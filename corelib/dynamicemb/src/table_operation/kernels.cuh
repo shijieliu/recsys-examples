@@ -210,24 +210,26 @@ __device__ __forceinline__ int find_cache_slot_1024(
   return -1;
 }
 
-template <typename Bucket>
-__device__ __forceinline__ int find_slot_128(
+template <int Width, typename Bucket>
+__device__ __forceinline__ int find_packed_slot(
     Bucket main, typename Bucket::KeyType key, uint64_t hash,
     const int64_t *bucket_rows) {
+  static_assert(Width == 128 || Width == 1024, "expected a fixed storage bucket width");
+  constexpr int vectors = Width / 16;
   const uint32_t target = Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash));
   const uint32_t empty = Bucket::digest_to_vector(Bucket::empty_digest());
   const auto *digest = reinterpret_cast<const uint4 *>(main.digests(0));
-  const int start = (hash & 127) / 16;
+  const int start = (hash & (Width - 1)) / 16;
 #pragma unroll 1
-  for (int group = 0; group < 8; group += 2) {
-    const int index = (start + group) & 7;
-    const uint4 first = digest[index], second = digest[(index + 1) & 7];
+  for (int group = 0; group < vectors; group += 2) {
+    const int index = (start + group) & (vectors - 1);
+    const uint4 first = digest[index], second = digest[(index + 1) & (vectors - 1)];
     uint64_t candidates = (uint64_t{pack_probe_candidates<Bucket>(second, target, empty)} << 32) |
                           pack_probe_candidates<Bucket>(first, target, empty);
     // One iteration per possible match or empty slot across 32 digests.
     while (candidates) {
       const int bit = __ffsll(candidates) - 1;
-      const int slot = (index * 16 + (bit >> 3) * 4 + (bit & 3)) & 127;
+      const int slot = (index * 16 + (bit >> 3) * 4 + (bit & 3)) & (Width - 1);
       const bool check_empty = bit & 4;
       auto *candidate = reinterpret_cast<typename Bucket::AtomicKey *>(main.keys(slot));
       if (bucket_rows && !check_empty)
@@ -345,9 +347,11 @@ __global__ void table_lookup_kernel(
         checked_overflow = true;
       }
       if (!leader) continue;
-    } else if (!EnableOverflow && !CachePrefetch && !BackingRows && bucket.capacity() == 128) {
+    } else if (!EnableOverflow && !CachePrefetch && !BackingRows &&
+               (bucket.capacity() == 128 || bucket.capacity() == 1024)) {
       // Only the probe changes. A scored hit still takes the slot lock below.
-      iter = find_slot_128(bucket, key, hashcode, nullptr);
+      iter = bucket.capacity() == 128 ? find_packed_slot<128>(bucket, key, hashcode, nullptr)
+                                      : find_packed_slot<1024>(bucket, key, hashcode, nullptr);
       found = iter >= 0;
     } else {
       int64_t step = 0;

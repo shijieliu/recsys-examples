@@ -179,7 +179,7 @@ __global__ void lookup_hbm_embedding_rows_kernel(
         int64_t slot = hash % width, steps = 0;
         bool found;
         if (width == 128) {
-          slot = find_slot_128(main, key, hash, tier.rows ? tier.rows + bucket * 128 : nullptr);
+          slot = find_packed_slot<128>(main, key, hash, tier.rows ? tier.rows + bucket * 128 : nullptr);
           found = slot >= 0;
         } else {
           found = main.probe<1>(key, slot, steps) == Table::BucketType::ProbeResult::Existed;

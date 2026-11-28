@@ -48,53 +48,56 @@ def test_eval_probes_crowded_bucket_in_table_order():
 
 @pytest.mark.parametrize("early_empty", [False, True])
 @pytest.mark.parametrize("same_as_empty_digest", [False, True])
-def test_eval_digest_candidates_preserve_slot_order(early_empty, same_as_empty_digest):
+@pytest.mark.parametrize("width, slot", [(128, 3), (1024, 515)])
+@pytest.mark.parametrize("policy", [ScorePolicy.CONST, ScorePolicy.ASSIGN, ScorePolicy.ACCUMULATE])
+def test_eval_digest_candidates_preserve_slot_order(early_empty, same_as_empty_digest, width, slot, policy):
     from dynamicemb.key_ownership import murmur3_fmix64
 
     def digest(key):
         return (int(murmur3_fmix64(key)) >> 32) & 255
 
+    last_vector = width - 16
     target = next(
-        k for k in range(30000)
-        if int(murmur3_fmix64(k)) & 112 == 112
+        k for k in range(1_000_000)
+        if int(murmur3_fmix64(k)) & last_vector == last_vector
         and (digest(k) == digest(-1)) == same_as_empty_digest
         and digest(k) != digest(-2)
     )
     collision = next(k for k in range(target + 1, target + 30000) if digest(k) == digest(target))
-    # Starting at 112, a false digest match forces the probe to continue.
-    # After wraparound, the key in slot 3 takes precedence over the empty
-    # slot in the same four-slot word. An earlier empty word stops the probe.
-    slots = [-2] * 128
-    slots[112], slots[0], slots[3] = collision, -1, target
+    # Start at the final digest vector. After wraparound, a matching key wins
+    # over an empty slot in the same four-slot word. In the larger bucket,
+    # tag collisions and tombstones precede the target by more than 512 slots.
+    slots = [-2] * width
+    slots[last_vector], slots[slot - 3], slots[slot] = collision, -1, target
     if early_empty:
-        slots[116] = -1
-    table = get_scored_table([128], bucket_capacity=128, use_rows=True)
+        slots[last_vector + 4] = -1
+    table = get_scored_table([width], bucket_capacity=width, use_rows=True)
     storage = table.table_storage_
-    storage[:1024].view(torch.int64).copy_(torch.tensor(slots, device="cuda"))
-    storage[1024:1152].copy_(torch.tensor([digest(k) for k in slots], dtype=torch.uint8, device="cuda"))
-    rows = torch.arange(128, device="cuda").roll(5)
-    mapping = (storage, table.table_bucket_offsets_, 128, rows, table.num_scores_, None)
-    values = torch.arange(128, dtype=torch.float32, device="cuda").reshape(128, 1)
+    storage[:8 * width].view(torch.int64).copy_(torch.tensor(slots, device="cuda"))
+    storage[8 * width:9 * width].copy_(torch.tensor([digest(k) for k in slots], dtype=torch.uint8, device="cuda"))
+    rows = torch.arange(width, device="cuda").roll(5)
+    mapping = (storage, table.table_bucket_offsets_, width, rows, table.num_scores_, None)
+    values = torch.arange(width, dtype=torch.float32, device="cuda").reshape(width, 1)
     layout = (torch.tensor([values.data_ptr()], device="cuda"), None, None, 1, 1, values.dtype)
     keys = torch.tensor([target], device="cuda")
     output, missing, _ = lookup_embedding_rows(keys, torch.zeros_like(keys), (mapping, layout), None, None)
     assert missing.item() == early_empty
     if not early_empty:
-        torch.testing.assert_close(output[0], values[rows[3]])
+        torch.testing.assert_close(output[0], values[rows[slot]])
 
     # The scored lookup shares this probe. An empty terminator must stop the
     # score write, and an equal digest alone must never select its neighbor.
-    score_words = storage[1152:2176].view(torch.int64)
+    score_words = storage[9 * width:17 * width].view(torch.int64)
     score_words.fill_(17)
     _, found, result_slots = table_lookup(
-        storage, table.table_bucket_offsets_, 128, keys, torch.zeros_like(keys),
-        torch.full_like(keys, 91), ScorePolicy.ASSIGN,
+        storage, table.table_bucket_offsets_, width, keys, torch.zeros_like(keys),
+        torch.full_like(keys, 91) if policy != ScorePolicy.CONST else None, policy,
     )
     assert found.item() == (not early_empty)
-    assert result_slots.item() == (-1 if early_empty else 3)
+    assert result_slots.item() == (-1 if early_empty else slot)
     expected = torch.full_like(score_words, 17)
     if not early_empty:
-        expected[3] = 91
+        expected[slot] = {ScorePolicy.CONST: 17, ScorePolicy.ASSIGN: 91, ScorePolicy.ACCUMULATE: 108}[policy]
     torch.testing.assert_close(score_words, expected)
 
 
