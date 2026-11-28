@@ -151,6 +151,58 @@ __device__ __forceinline__ int64_t cache_warp_find(
   return -1;
 }
 
+// Encode the four 4-slot words of a digest vector. For each word, bits 0..3
+// identify candidate keys and bits 4..7 identify possible empty slots. This
+// matches Bucket::probe's order even when the key has the empty-slot digest.
+template <typename Bucket>
+__device__ __forceinline__ uint32_t pack_probe_candidates(
+    uint4 digests, uint32_t target, uint32_t empty) {
+  using Comparator = typename Bucket::VectorComparator;
+  const uint32_t words[] = {digests.x, digests.y, digests.z, digests.w};
+  uint32_t packed = 0;
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const uint32_t matches = Comparator::compare(words[w], target);
+    const uint32_t vacancies = Comparator::compare(words[w], empty);
+    const uint32_t flags = matches | (vacancies << 4);
+    // The four byte weights 1, 2, 4, 8 gather the low and high flags into
+    // separate nibbles in the high byte of the product.
+    packed |= ((flags * 0x01020408u) >> 24) << (w * 8);
+  }
+  return packed;
+}
+
+template <typename Bucket>
+__device__ __forceinline__ int find_slot_128(
+    Bucket main, typename Bucket::KeyType key, uint64_t hash,
+    const int64_t *bucket_rows) {
+  const uint32_t target = Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash));
+  const uint32_t empty = Bucket::digest_to_vector(Bucket::empty_digest());
+  const auto *digest = reinterpret_cast<const uint4 *>(main.digests(0));
+  const int start = (hash & 127) / 16;
+#pragma unroll 1
+  for (int group = 0; group < 8; group += 2) {
+    const int index = (start + group) & 7;
+    const uint4 first = digest[index], second = digest[(index + 1) & 7];
+    uint64_t candidates = (uint64_t{pack_probe_candidates<Bucket>(second, target, empty)} << 32) |
+                          pack_probe_candidates<Bucket>(first, target, empty);
+    // One iteration per possible match or empty slot across 32 digests.
+    while (candidates) {
+      const int bit = __ffsll(candidates) - 1;
+      const int slot = (index * 16 + (bit >> 3) * 4 + (bit & 3)) & 127;
+      const bool check_empty = bit & 4;
+      auto *candidate = reinterpret_cast<typename Bucket::AtomicKey *>(main.keys(slot));
+      if (bucket_rows && !check_empty)
+        asm volatile("prefetch.global.L2 [%0];" : : "l"(bucket_rows + slot));
+      const auto stored_key = candidate->load(cuda::std::memory_order_relaxed);
+      if (!check_empty && stored_key == key) return slot;
+      if (check_empty && stored_key == Bucket::empty_key()) return -1;
+      candidates &= candidates - 1;
+    }
+  }
+  return -1;
+}
+
 struct BackingValueLookup {
   const int64_t *slot_to_row, *ptrs, *emb_dims, *widths;
   const bool *needed;
@@ -254,6 +306,10 @@ __global__ void table_lookup_kernel(
         checked_overflow = true;
       }
       if (!leader) continue;
+    } else if (!EnableOverflow && !CachePrefetch && !BackingRows && bucket.capacity() == 128) {
+      // Only the probe changes. A scored hit still takes the slot lock below.
+      iter = find_slot_128(bucket, key, hashcode, nullptr);
+      found = iter >= 0;
     } else {
       int64_t step = 0;
       found = bucket.probe<ProbingGroupSize>(key, iter, step) == Bucket::ProbeResult::Existed;

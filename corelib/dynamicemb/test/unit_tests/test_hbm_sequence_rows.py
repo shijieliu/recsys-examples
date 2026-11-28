@@ -14,7 +14,7 @@ from dynamicemb import (
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
 from dynamicemb.key_value_table import _eval_lookup_storage
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy, get_scored_table
-from dynamicemb_extensions import load_from_flat_table_emb, lookup_embedding_rows
+from dynamicemb_extensions import load_from_flat_table_emb, lookup_embedding_rows, table_lookup
 
 
 def test_eval_probes_crowded_bucket_in_table_order():
@@ -81,6 +81,21 @@ def test_eval_digest_candidates_preserve_slot_order(early_empty, same_as_empty_d
     assert missing.item() == early_empty
     if not early_empty:
         torch.testing.assert_close(output[0], values[rows[3]])
+
+    # The scored lookup shares this probe. An empty terminator must stop the
+    # score write, and an equal digest alone must never select its neighbor.
+    score_words = storage[1152:2176].view(torch.int64)
+    score_words.fill_(17)
+    _, found, result_slots = table_lookup(
+        storage, table.table_bucket_offsets_, 128, keys, torch.zeros_like(keys),
+        torch.full_like(keys, 91), ScorePolicy.ASSIGN,
+    )
+    assert found.item() == (not early_empty)
+    assert result_slots.item() == (-1 if early_empty else 3)
+    expected = torch.full_like(score_words, 17)
+    if not early_empty:
+        expected[3] = 91
+    torch.testing.assert_close(score_words, expected)
 
 
 @pytest.mark.parametrize("table_stride", [128, 384])

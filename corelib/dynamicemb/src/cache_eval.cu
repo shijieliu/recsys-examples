@@ -96,57 +96,6 @@ __global__ void lookup_cached_embedding_rows_kernel(
   else backing.copy(tid, row, word_bytes, dst, lane);
 }
 
-// Encode the four 4-slot words of a digest vector. For each word, bits 0..3
-// identify candidate keys and bits 4..7 identify possible empty slots. This
-// matches Bucket::probe's order even when the key has the empty-slot digest.
-__device__ __forceinline__ uint32_t pack_probe_candidates(
-    uint4 digests, uint32_t target, uint32_t empty) {
-  using Comparator = Table::BucketType::VectorComparator;
-  const uint32_t words[] = {digests.x, digests.y, digests.z, digests.w};
-  uint32_t packed = 0;
-#pragma unroll
-  for (int w = 0; w < 4; ++w) {
-    const uint32_t matches = Comparator::compare(words[w], target);
-    const uint32_t vacancies = Comparator::compare(words[w], empty);
-    const uint32_t flags = matches | (vacancies << 4);
-    // The four byte weights 1, 2, 4, 8 gather the low and high flags into
-    // separate nibbles in the high byte of the product.
-    packed |= ((flags * 0x01020408u) >> 24) << (w * 8);
-  }
-  return packed;
-}
-
-__device__ __forceinline__ int read_only_probe_128(
-    Table::BucketType main, uint64_t key, uint64_t hash,
-    const int64_t *bucket_rows) {
-  using Bucket = Table::BucketType;
-  const uint32_t target = Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash));
-  const uint32_t empty = Bucket::digest_to_vector(Bucket::empty_digest());
-  const auto *digest = reinterpret_cast<const uint4 *>(main.digests(0));
-  const int start = (hash & 127) / 16;
-#pragma unroll 1
-  for (int group = 0; group < 8; group += 2) {
-    const int index = (start + group) & 7;
-    const uint4 first = digest[index], second = digest[(index + 1) & 7];
-    uint64_t candidates = (uint64_t{pack_probe_candidates(second, target, empty)} << 32) |
-                          pack_probe_candidates(first, target, empty);
-    // One iteration per possible match or empty slot across 32 digests.
-    while (candidates) {
-      const int bit = __ffsll(candidates) - 1;
-      const int slot = (index * 16 + (bit >> 3) * 4 + (bit & 3)) & 127;
-      const bool check_empty = bit & 4;
-      auto *candidate = reinterpret_cast<Bucket::AtomicKey *>(main.keys(slot));
-      if (bucket_rows && !check_empty)
-        asm volatile("prefetch.global.L2 [%0];" : : "l"(bucket_rows + slot));
-      const auto stored_key = candidate->load(cuda::std::memory_order_relaxed);
-      if (!check_empty && stored_key == key) return slot;
-      if (check_empty && stored_key == Bucket::empty_key()) return -1;
-      candidates &= candidates - 1;
-    }
-  }
-  return -1;
-}
-
 // Most warps lie inside one table. For up to 32 tables, each lane reads
 // one table end; the ballot skips all empty segments at the start of a warp.
 // Only requests crossing the next boundary need a per-request upper bound.
@@ -201,7 +150,7 @@ __global__ void lookup_hbm_embedding_rows_kernel(
         int64_t slot = hash % width, steps = 0;
         bool found;
         if (width == 128) {
-          slot = read_only_probe_128(main, key, hash, tier.rows ? tier.rows + bucket * 128 : nullptr);
+          slot = find_slot_128(main, key, hash, tier.rows ? tier.rows + bucket * 128 : nullptr);
           found = slot >= 0;
         } else {
           found = main.probe<1>(key, slot, steps) == Table::BucketType::ProbeResult::Existed;
