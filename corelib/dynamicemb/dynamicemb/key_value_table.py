@@ -96,6 +96,7 @@ from dynamicemb_extensions import (
     gather_embedding,
     expand_table_ids_cuda,
     lookup_embedding_rows,
+    gather_mapped_training_rows,
 )
 from dynamicemb_extensions import load_from_flat_table_contiguous as _load_contiguous
 from dynamicemb_extensions import load_from_flat_table_emb as _load_emb
@@ -1423,6 +1424,7 @@ def load_from_flat(
     *,
     num_valid: Optional[torch.Tensor] = None,
     host_num_valid: Optional[int] = None,
+    group_host_rows: bool = False,
 ) -> torch.Tensor:
     """Rows ``indices`` of the value buffers, one output row per index.
 
@@ -1440,7 +1442,11 @@ def load_from_flat(
         max_dim = state.value_dim
         _load = _load_value
     output = torch.empty(N, max_dim, dtype=state.emb_dtype, device=state.device)
-    if N > 0:
+    if group_host_rows:
+        gather_mapped_training_rows(
+            state.table_ptrs_dev, indices, table_ids, output, num_valid, host_num_valid
+        )
+    elif N > 0:
         _load(
             state.table_ptrs_dev,
             indices,
@@ -3304,6 +3310,19 @@ class DynamicEmbStorage(Storage):
             score_source(self._state, lfu_accumulated_frequency, key_scores),
             host_num_valid=host_num_valid,
         )
+        # Training passes its unique keys here. On large host batches,
+        # order the reads by physical address and keep the original GPU row
+        # for fan-out and the optimizer. Sorting costs more on short batches.
+        capacity = indices.numel()
+        bound = capacity if host_num_valid is None else min(capacity, host_num_valid)
+        group_host_rows = (
+            self._state.training
+            and copy_mode == CopyMode.VALUE
+            and self._state.uniform_value_shape
+            and 131072 <= bound
+            and capacity < 2**31
+            and not self._state.tables[0].is_device_buffer()
+        )
         values = load_from_flat(
             self._state,
             indices,
@@ -3311,6 +3330,7 @@ class DynamicEmbStorage(Storage):
             copy_mode=copy_mode,
             num_valid=num_valid,
             host_num_valid=host_num_valid,
+            group_host_rows=group_host_rows,
         )
         return (*found, values)
 
@@ -3998,44 +4018,62 @@ class HybridStorage(Storage):
             miss_inputs=(missing_indices_hbm,),
             host_num_valid=host_num_valid,
         )
-        host_values = load_from_flat(
-            self._host,
-            indices_host,
-            missing_table_ids_hbm,
-            copy_mode=copy_mode,
-            num_valid=num_missing_hbm,
-            host_num_valid=host_num_valid,
-        )
-        # Only host-tier hits have a value and score to copy back to the original rows.
-        num_hits, host_rows, (output_rows,) = flagged_compact(
-            founds_host,
-            [missing_indices_hbm],
-            num_missing_hbm,
-            host_num_valid=host_num_valid,
-        )
-        gather_embedding(
-            host_values,
-            values,
-            host_rows,
-            output_rows,
-            num_valid=num_hits,
-            host_num_valid=host_num_valid,
-        )
-        gather_embedding(
-            scores_host,
-            scores_hbm,
-            host_rows,
-            output_rows,
-            num_valid=num_hits,
-            host_num_valid=host_num_valid,
-        )
-        fill_rows(
-            founds_hbm,
-            True,
-            indices=output_rows,
-            num_valid=num_hits,
-            host_num_valid=host_num_valid,
-        )
+        if (
+            self.training
+            and copy_mode == CopyMode.VALUE
+            and self._host.uniform_value_shape
+            and self._hbm.uniform_value_shape
+            and self._host.emb_dtype == self._hbm.emb_dtype
+            and self._host.emb_dim == self._hbm.emb_dim
+            and self._host.value_dim == self._hbm.value_dim
+            and indices_host.numel() < 2**31
+        ):
+            # The compacted HBM misses already map each host result to its final
+            # position in the unique-value buffer used for backward.
+            gather_mapped_training_rows(
+                self._host.table_ptrs_dev, indices_host, missing_table_ids_hbm,
+                values, num_missing_hbm, host_num_valid,
+                (missing_indices_hbm, founds_host, scores_host, founds_hbm, scores_hbm),
+            )
+        else:
+            host_values = load_from_flat(
+                self._host,
+                indices_host,
+                missing_table_ids_hbm,
+                copy_mode=copy_mode,
+                num_valid=num_missing_hbm,
+                host_num_valid=host_num_valid,
+            )
+            # Only host-tier hits have a value and score to copy back to the original rows.
+            num_hits, host_rows, (output_rows,) = flagged_compact(
+                founds_host,
+                [missing_indices_hbm],
+                num_missing_hbm,
+                host_num_valid=host_num_valid,
+            )
+            gather_embedding(
+                host_values,
+                values,
+                host_rows,
+                output_rows,
+                num_valid=num_hits,
+                host_num_valid=host_num_valid,
+            )
+            gather_embedding(
+                scores_host,
+                scores_hbm,
+                host_rows,
+                output_rows,
+                num_valid=num_hits,
+                host_num_valid=host_num_valid,
+            )
+            fill_rows(
+                founds_hbm,
+                True,
+                indices=output_rows,
+                num_valid=num_hits,
+                host_num_valid=host_num_valid,
+            )
         return (
             num_missing_both,
             missing_keys_both,

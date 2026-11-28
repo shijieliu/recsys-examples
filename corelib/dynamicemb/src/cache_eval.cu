@@ -230,13 +230,13 @@ __device__ void fan_out_row(const T *src, T *out, int64_t width,
   }
 }
 
-// Each warp streams the compact sequence of distinct host addresses and
-// writes exactly one complete embedding to its first final output position.
-template <bool Fixed512>
-__global__ void read_mapped_eval_anchors(const int64_t *sources, const int *destinations,
-                                         const int *count, uint8_t *out, int64_t row_bytes) {
+// One warp copies one mapped source row to its original GPU destination.
+// Evaluation supplies a compact int32 count; training may bound it on device.
+template <bool Fixed512, typename Count>
+__global__ void read_mapped_rows(const int64_t *sources, const int *destinations,
+                                 const Count *count, uint8_t *out, int64_t row_bytes, int capacity) {
   constexpr int warps = 4;
-  const int n = *count;
+  const int64_t n = count ? min(int64_t(capacity), int64_t(*count)) : capacity;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   for (int64_t i = int64_t(blockIdx.x) * warps + warp; i < n; i += int64_t(gridDim.x) * warps) {
     const auto address = sources[i];
@@ -326,8 +326,8 @@ void copy_grouped_eval_rows(const at::Tensor &addresses, const at::Tensor &ordin
   const int copy_blocks = std::min<int64_t>(sms, (n + 3) / 4);
   auto launch = [&](auto fixed) {
     constexpr bool fixed512 = decltype(fixed)::value;
-    read_mapped_eval_anchors<fixed512><<<copy_blocks, 128, 0, stream>>>(
-        addresses.data_ptr<int64_t>(), ordinals.data_ptr<int>(), count.data_ptr<int>(), out, row_bytes);
+    read_mapped_rows<fixed512><<<copy_blocks, 128, 0, stream>>>(
+        addresses.data_ptr<int64_t>(), ordinals.data_ptr<int>(), count.data_ptr<int>(), out, row_bytes, static_cast<int>(n));
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
     distribute_mapped_eval_anchors<fixed512><<<(n + 7) / 8, 256, 0, stream>>>(
         sorted.data_ptr<int64_t>(), positions.data_ptr<int>(), n, out, row_bytes);
@@ -341,6 +341,112 @@ void check_vector(const at::Tensor &t, at::Device device, at::ScalarType dtype,
                   const char *name) {
   TORCH_CHECK(t.device() == device && t.scalar_type() == dtype && t.dim() == 1 &&
               t.is_contiguous(), "invalid ", name, " tensor for lookup_embedding_rows");
+}
+
+// The pure-host training buffer uses identity destinations. Hybrid training
+// scatters each host hit into its HBM-miss position and publishes its score.
+using TrainingScatter = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>;
+struct TrainingScatterView {
+  const int64_t *out_rows, *scores;
+  const bool *found;
+  bool *out_found;
+  int64_t *out_scores;
+};
+
+__global__ void describe_mapped_training_rows(
+    const int64_t *bases, int64_t tables, const int64_t *rows, const int64_t *tids,
+    TrainingScatterView scatter, int outputs, const int64_t *live, int bound,
+    int64_t bytes, int64_t *addresses, int *positions) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= bound) return;
+  int64_t address = 0;
+  int destination = 0;
+  if (i < counted_limit(live, bound) && rows[i] >= 0 && (!scatter.found || scatter.found[i])) {
+    const int64_t tid = tids[i], row = scatter.out_rows ? scatter.out_rows[i] : i;
+    if (tid >= 0 && tid < tables && row >= 0 && row < outputs) {
+      destination = static_cast<int>(row);
+      address = bases[tid] + rows[i] * bytes;
+      if (scatter.found) {
+        scatter.out_found[destination] = true;
+        scatter.out_scores[destination] = scatter.scores[i];
+      }
+    }
+  }
+  addresses[i] = address;
+  positions[i] = destination;
+}
+
+void gather_mapped_training_rows(const at::Tensor &bases, const at::Tensor &rows,
+                                 const at::Tensor &tids, const at::Tensor &output,
+                                 const CacheOptionalTensor &num_valid,
+                                 std::optional<int64_t> host_num_valid,
+                                 const std::optional<TrainingScatter> &scatter) {
+  const auto dev = output.device();
+  TORCH_CHECK(output.is_cuda() && output.dim() == 2 && output.size(1) > 0 &&
+              output.is_contiguous() && output.size(0) <= INT_MAX, "invalid mapped row output");
+  const c10::cuda::CUDAGuard guard(dev);
+  auto check = [&](const at::Tensor &t, at::ScalarType dtype, int64_t size, const char *name) {
+    check_vector(t, dev, dtype, name);
+    TORCH_CHECK(t.numel() == size, "invalid length for ", name);
+  };
+  const int64_t capacity = rows.numel();
+  check_vector(bases, dev, at::kLong, "mapped table pointers");
+  check_vector(rows, dev, at::kLong, "physical row ids");
+  check(tids, at::kLong, capacity, "table ids");
+  TrainingScatterView dst{};
+  if (scatter) {
+    const auto &[out_rows, found, scores, out_found, out_scores] = *scatter;
+    check(out_rows, at::kLong, capacity, "output rows");
+    check(found, at::kBool, capacity, "source hits");
+    check(scores, at::kLong, capacity, "source scores");
+    check(out_found, at::kBool, output.size(0), "output hits");
+    check(out_scores, at::kLong, output.size(0), "output scores");
+    dst = {out_rows.data_ptr<int64_t>(), scores.data_ptr<int64_t>(), found.data_ptr<bool>(),
+           out_found.data_ptr<bool>(), out_scores.data_ptr<int64_t>()};
+  } else {
+    TORCH_CHECK(output.size(0) == capacity, "identity gather expects one output per input");
+  }
+  const int64_t bound = counted_host_limit(host_num_valid, capacity);
+  const auto *live = counted_num_valid_ptr(num_valid, dev);
+  TORCH_CHECK(bound <= INT_MAX, "too many mapped rows to sort");
+  if (bound == 0) return;
+  const int n = static_cast<int>(bound);
+  const int64_t width = output.size(1) * output.element_size();
+  auto sources = at::empty({n}, rows.options());
+  auto positions = at::empty({n}, rows.options().dtype(at::kInt));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  describe_mapped_training_rows<<<(bound + 255) / 256, 256, 0, stream>>>(
+      bases.data_ptr<int64_t>(), bases.numel(), rows.data_ptr<int64_t>(), tids.data_ptr<int64_t>(),
+      dst, output.size(0), live, n, width, sources.data_ptr<int64_t>(), positions.data_ptr<int>());
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  // Descending order keeps zero addresses for nonhits and the capacity tail
+  // after real sources. The transfer kernel honors the original device count.
+  if (n >= 4096) {
+    auto sorted = at::empty_like(sources);
+    auto sorted_positions = at::empty_like(positions);
+    size_t bytes = 0;
+    auto sort = [&](void *tmp) {
+      // Zero marks a miss or padding. Descending order puts live rows at the front.
+      return cub::DeviceRadixSort::SortPairsDescending(
+          tmp, bytes, sources.data_ptr<int64_t>(), sorted.data_ptr<int64_t>(),
+          positions.data_ptr<int>(), sorted_positions.data_ptr<int>(), n, 0, 64, stream);
+    };
+    C10_CUDA_CHECK(sort(nullptr));
+    auto tmp = at::empty({int64_t(bytes)}, rows.options().dtype(at::kByte));
+    C10_CUDA_CHECK(sort(tmp.data_ptr()));
+    sources = std::move(sorted);
+    positions = std::move(sorted_positions);
+  }
+  const int blocks = std::min<int64_t>(at::cuda::getCurrentDeviceProperties()->multiProcessorCount,
+                                       (int64_t(n) + 3) / 4);
+  auto launch = [&](auto fixed) {
+    read_mapped_rows<decltype(fixed)::value><<<blocks, 128, 0, stream>>>(
+        sources.data_ptr<int64_t>(), positions.data_ptr<int>(), live,
+        static_cast<uint8_t *>(output.data_ptr()), width, n);
+  };
+  if (width == 512 && !(reinterpret_cast<uintptr_t>(output.data_ptr()) & 15)) launch(std::true_type{});
+  else launch(std::false_type{});
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 Table eval_table(const at::Tensor &storage, int64_t capacity, int64_t words,
@@ -496,6 +602,10 @@ std::tuple<at::Tensor, CacheOptionalTensor, CacheOptionalTensor> lookup_embeddin
 } // namespace dyn_emb
 
 void bind_cache_eval(py::module &m) {
+  m.def("gather_mapped_training_rows", &dyn_emb::gather_mapped_training_rows,
+        py::arg("table_ptrs"), py::arg("rows"), py::arg("table_ids"), py::arg("output"),
+        py::arg("num_valid") = py::none(), py::arg("host_num_valid") = py::none(),
+        py::arg("scatter") = py::none());
   m.def("lookup_embedding_rows", &dyn_emb::lookup_embedding_rows, py::arg("keys"),
         py::arg("table_ids"), py::arg("primary_map"), py::arg("overflow"),
         py::arg("backing_map"), py::arg("num_valid") = py::none(),
