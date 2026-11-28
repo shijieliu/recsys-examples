@@ -1435,6 +1435,70 @@ def test_lookup_in_cache_matches_lookup_and_pin(host_n, device_n, policy, n):
         torch.testing.assert_close(tensor, expected)
 
 
+@pytest.mark.parametrize("early_empty,overflow", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("empty_tag,second_wave", [(False, False), (False, True), (True, True)])
+@pytest.mark.parametrize("policy", [ScorePolicy.CONST, ScorePolicy.ASSIGN, ScorePolicy.ACCUMULATE])
+def test_cache_lookup_packed_probe_order(early_empty, overflow, empty_tag, second_wave, policy):
+    from dynamicemb.key_ownership import murmur3_fmix64
+
+    def digest(key):
+        return (int(murmur3_fmix64(key)) >> 32) & 255
+
+    # Start at the last digest vector. A false tag match precedes the
+    # wraparound. Either an empty earlier word stops the main probe, or a
+    # matching key wins over the empty slot within its own four-slot word.
+    target = next(
+        k for k in range(1, 1_000_000)
+        if int(murmur3_fmix64(k)) & 1008 == 1008
+        and (digest(k) == digest(-1)) == empty_tag and digest(k) != digest(-2)
+    )
+    collision = next(k for k in range(target + 1, target + 100000) if digest(k) == digest(target))
+    table = get_scored_table([1024], bucket_capacity=1024, enable_overflow=True)
+    main = table.table_storage_
+    slot = 515 if second_wave else 3
+    contents = [-2] * 1024
+    contents[slot - 3], contents[slot], contents[1008] = -1, target, collision
+    if early_empty:
+        contents[1012] = -1
+    main[:8192].view(torch.int64).copy_(torch.tensor(contents, device="cuda"))
+    main[8192:9216].copy_(torch.tensor([digest(k) for k in contents], device="cuda", dtype=torch.uint8))
+    main_scores = main[9216:17408].view(torch.int64)
+    main_scores.fill_(17)
+
+    cap = table.overflow_bucket_capacity_
+    backing = table.overflow_table_storage_
+    ovf_slot = (int(murmur3_fmix64(target)) & ((1 << 63) - 1)) % cap
+    ovf_scores = backing[9 * cap:17 * cap].view(torch.int64)
+    ovf_scores.fill_(17)
+    if overflow:
+        backing[:8 * cap].view(torch.int64)[ovf_slot] = target
+        backing[8 * cap + ovf_slot] = digest(target)
+
+    keys = torch.tensor([target, -1, -2, -3, target], device="cuda")
+    value = None if policy == ScorePolicy.CONST else torch.full_like(keys, 91)
+    miss, slots, tids = lookup_in_cache(
+        keys, keys.new_tensor([0, 4]), main, table.table_bucket_offsets_, 1024,
+        table._ref_counter, backing, cap, table.overflow_output_offsets_,
+        value, policy, num_scores=1, num_valid=keys.new_tensor([4]), host_num_valid=4,
+    )
+    expected = slot if not early_empty else 1024 + ovf_slot if overflow else -1
+    assert slots[:4].tolist() == [expected, -1, -1, -1]
+    assert miss[:4].tolist() == [expected < 0, True, True, True]
+    assert tids[:4].tolist() == [0] * 4
+    assert int(table._ref_counter.sum()) == int(expected >= 0)
+    if expected >= 0:
+        assert int(table._ref_counter[expected]) == 1
+    changed = {ScorePolicy.CONST: 17, ScorePolicy.ASSIGN: 91, ScorePolicy.ACCUMULATE: 108}[policy]
+    expected_main = torch.full_like(main_scores, 17)
+    expected_ovf = torch.full_like(ovf_scores, 17)
+    if not early_empty:
+        expected_main[slot] = changed
+    elif overflow:
+        expected_ovf[ovf_slot] = changed
+    torch.testing.assert_close(main_scores, expected_main)
+    torch.testing.assert_close(ovf_scores, expected_ovf)
+
+
 @pytest.mark.parametrize("count, live", [(-3, 0), (CAP + 9, CAP)])
 def test_count_is_clamped(count, live):
     """The count is clamped to [0, capacity]. The arrays are the first CAP entries of

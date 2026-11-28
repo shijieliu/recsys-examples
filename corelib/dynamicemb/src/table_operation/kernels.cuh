@@ -172,6 +172,44 @@ __device__ __forceinline__ uint32_t pack_probe_candidates(
   return packed;
 }
 
+// One warp spans 512 contiguous digests in each of two probe rounds.
+// Keep the four-slot key-before-empty order of LinearBucket::probe.
+template <typename Bucket>
+__device__ __forceinline__ int find_cache_slot_1024(
+    Bucket bucket, typename Bucket::KeyType key, int64_t hash) {
+  const int lane = threadIdx.x & 31;
+  const int start = (hash & 1023) / 16;
+  const auto *vectors = reinterpret_cast<const uint4 *>(bucket.digests(0));
+  const uint32_t target = Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash));
+  const uint32_t empty = Bucket::digest_to_vector(Bucket::empty_digest());
+#pragma unroll
+  for (int wave = 0; wave < 64; wave += 32) {
+    const int vector = (start + wave + lane) & 63;
+    auto flags = pack_probe_candidates<Bucket>(vectors[vector], target, empty);
+    int result = -1;
+    bool stop = false;
+    while (flags) {
+      const int bit = __ffs(flags) - 1;
+      const int slot = vector * 16 + (bit / 8) * 4 + (bit & 3);
+      const auto existing = reinterpret_cast<typename Bucket::AtomicKey *>(bucket.keys(slot))
+                                ->load(cuda::std::memory_order_relaxed);
+      if ((bit & 4) == 0 && existing == key) {
+        result = slot;
+        stop = true;
+        break;
+      }
+      if ((bit & 4) && existing == Bucket::empty_key()) {
+        stop = true;
+        break;
+      }
+      flags &= flags - 1;
+    }
+    const unsigned stopped = __ballot_sync(0xffffffff, stop);
+    if (stopped) return __shfl_sync(0xffffffff, result, __ffs(stopped) - 1);
+  }
+  return -1;
+}
+
 template <typename Bucket>
 __device__ __forceinline__ int find_slot_128(
     Bucket main, typename Bucket::KeyType key, uint64_t hash,
@@ -299,7 +337,8 @@ __global__ void table_lookup_kernel(
     bool checked_overflow = false;
     Iter overflow_slot = -1;
     if constexpr (cooperative) {
-      iter = cache_warp_find<false>(bucket, key, hashcode);
+      iter = bucket.capacity() == 1024 ? find_cache_slot_1024(bucket, key, hashcode)
+                                       : cache_warp_find<false>(bucket, key, hashcode);
       found = iter >= 0;
       if (!found) {
         overflow_slot = cache_warp_find<true>(ovf_table[t_id], key, hashcode);
