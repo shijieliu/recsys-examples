@@ -230,24 +230,43 @@ __device__ void fan_out_row(const T *src, T *out, int64_t width,
   }
 }
 
+// Training's 24 sort bits are one validity bit followed by 23 region bits.
+// The latter group 64 KiB pages modulo 512 GiB. Aliasing changes only the
+// read order: the pair retains every original address bit. The output bound
+// is INT_MAX, so bit 31 of the output ordinal can hold the source bit that
+// the validity mark displaces. A mapped address in region zero is still a hit.
+constexpr int kMinMappedSortRows = 4096;
+constexpr int kMappedRegionBegin = 16, kMappedRegionEnd = 40;
+constexpr uint64_t kMappedValid = uint64_t{1} << (kMappedRegionEnd - 1);
+constexpr uint32_t kSavedAddressBit = uint32_t{1} << 31;
+
 // One warp copies one mapped source row to its original GPU destination.
 // Evaluation supplies a compact int32 count; training may bound it on device.
-template <bool Fixed512, typename Count>
+template <bool Fixed512, bool Training = false, typename Count>
 __global__ void read_mapped_rows(const int64_t *sources, const int *destinations,
                                  const Count *count, uint8_t *out, int64_t row_bytes, int capacity) {
   constexpr int warps = 4;
   const int64_t n = count ? min(int64_t(capacity), int64_t(*count)) : capacity;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   for (int64_t i = int64_t(blockIdx.x) * warps + warp; i < n; i += int64_t(gridDim.x) * warps) {
-    const auto address = sources[i];
-    if (address) {
+    const uint64_t key = static_cast<uint64_t>(sources[i]);
+    // Sorted training rows place all misses last. Every later grid-stride
+    // entry of this warp is also a miss. Small unsorted gathers skip individually.
+    if constexpr (Training) {
+      if (capacity >= kMinMappedSortRows && !key) return;
+    }
+    if (key) {
+      const uint32_t packed_position = static_cast<uint32_t>(destinations[i]);
+      const uint32_t position = Training ? packed_position & ~kSavedAddressBit : packed_position;
+      const uint64_t address = Training
+          ? (key & ~kMappedValid) | ((packed_position & kSavedAddressBit) ? kMappedValid : 0) : key;
       const auto *src = reinterpret_cast<const uint8_t *>(address);
       if constexpr (Fixed512) {
-        auto *dst = reinterpret_cast<uint4 *>(out) + int64_t(destinations[i]) * 32;
+        auto *dst = reinterpret_cast<uint4 *>(out) + int64_t(position) * 32;
         if (!(address & 15)) dst[lane] = reinterpret_cast<const uint4 *>(src)[lane];
         else copy_cache_region(src, reinterpret_cast<uint8_t *>(dst), 512, lane, 32);
       } else {
-        auto *dst = out + int64_t(destinations[i]) * row_bytes;
+        auto *dst = out + int64_t(position) * row_bytes;
         copy_cache_region(src, dst, row_bytes, lane, 32);
       }
     }
@@ -372,8 +391,9 @@ __global__ void describe_mapped_training_rows(
       }
     }
   }
-  addresses[i] = address;
-  positions[i] = destination;
+  const uint64_t raw = static_cast<uint64_t>(address);
+  addresses[i] = raw ? raw | kMappedValid : 0;
+  positions[i] = uint32_t(destination) | ((raw & kMappedValid) ? kSavedAddressBit : 0);
 }
 
 void gather_mapped_training_rows(const at::Tensor &bases, const at::Tensor &rows,
@@ -421,15 +441,17 @@ void gather_mapped_training_rows(const at::Tensor &bases, const at::Tensor &rows
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   // Descending order keeps zero addresses for nonhits and the capacity tail
   // after real sources. The transfer kernel honors the original device count.
-  if (n >= 4096) {
+  if (n >= kMinMappedSortRows) {
     auto sorted = at::empty_like(sources);
     auto sorted_positions = at::empty_like(positions);
     size_t bytes = 0;
     auto sort = [&](void *tmp) {
       // Zero marks a miss or padding. Descending order puts live rows at the front.
       return cub::DeviceRadixSort::SortPairsDescending(
-          tmp, bytes, sources.data_ptr<int64_t>(), sorted.data_ptr<int64_t>(),
-          positions.data_ptr<int>(), sorted_positions.data_ptr<int>(), n, 0, 64, stream);
+          tmp, bytes, reinterpret_cast<uint64_t *>(sources.data_ptr<int64_t>()),
+          reinterpret_cast<uint64_t *>(sorted.data_ptr<int64_t>()),
+          positions.data_ptr<int>(), sorted_positions.data_ptr<int>(), n,
+          kMappedRegionBegin, kMappedRegionEnd, stream);
     };
     C10_CUDA_CHECK(sort(nullptr));
     auto tmp = at::empty({int64_t(bytes)}, rows.options().dtype(at::kByte));
@@ -440,7 +462,7 @@ void gather_mapped_training_rows(const at::Tensor &bases, const at::Tensor &rows
   const int blocks = std::min<int64_t>(at::cuda::getCurrentDeviceProperties()->multiProcessorCount,
                                        (int64_t(n) + 3) / 4);
   auto launch = [&](auto fixed) {
-    read_mapped_rows<decltype(fixed)::value><<<blocks, 128, 0, stream>>>(
+    read_mapped_rows<decltype(fixed)::value, true><<<blocks, 128, 0, stream>>>(
         sources.data_ptr<int64_t>(), positions.data_ptr<int>(), live,
         static_cast<uint8_t *>(output.data_ptr()), width, n);
   };

@@ -23,6 +23,8 @@ from dynamicemb_extensions import gather_mapped_training_rows
     [
         (19, None, None),
         (19, 15, 0),
+        (4095, None, 4093),  # Unsorted holes must be skipped individually.
+        (4096, None, 4093),  # Sorted misses follow all live sources.
         (4103, 4099, 4093),
         (4103, 4096, 4102),
     ],
