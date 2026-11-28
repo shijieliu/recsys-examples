@@ -37,14 +37,19 @@ struct EvalTier {
   const int64_t *buckets, *rows, *ptrs, *emb_dims, *value_dims;
   int64_t emb_dim, value_dim;
 
+  template <int MainWidth = 0, int OverflowWidth = 0>
   __device__ int64_t find(uint64_t key, int64_t hash, int64_t tid,
                           Table overflow = {}, const int64_t *ovf_offsets = nullptr) const {
+    // Specialize each probe's divisor only when dispatch validated its layout.
+    Table main = table;
+    if constexpr (MainWidth) main.bucket_capacity_ = MainWidth;
+    if constexpr (OverflowWidth) overflow.bucket_capacity_ = OverflowWidth;
     int64_t bucket = 0, begin, cap;
-    table.home_bucket(buckets, tid, hash, &bucket, &begin, &cap);
+    main.home_bucket(buckets, tid, hash, &bucket, &begin, &cap);
     if (!cap) return -1;
-    auto slot = cache_warp_find<false, false, kEvalLanes>(table[bucket], key, hash);
+    auto slot = cache_warp_find<false, false, kEvalLanes>(main[bucket], key, hash);
     if (slot >= 0) {
-      const int64_t width = table.bucket_capacity();
+      const int64_t width = main.bucket_capacity();
       return rows ? rows[bucket * width + slot] : (bucket - begin) * width + slot;
     }
     if (ovf_offsets) {
@@ -52,14 +57,6 @@ struct EvalTier {
       if (slot >= 0) return ovf_offsets[tid] + slot;
     }
     return -1;
-  }
-
-  __device__ void copy(int64_t tid, int64_t row, int64_t word_bytes,
-                       uint8_t *dst, int lane) const {
-    const int64_t stride = value_dims ? value_dims[tid] : value_dim;
-    const int64_t bytes = (emb_dims ? emb_dims[tid] : emb_dim) * word_bytes;
-    const auto *src = reinterpret_cast<const uint8_t *>(ptrs[tid]) + row * stride * word_bytes;
-    copy_cache_region(src, dst, bytes, lane, kEvalLanes);
   }
 
   __device__ const uint8_t *address(int64_t tid, int64_t row, int64_t word_bytes) const {
@@ -72,28 +69,59 @@ struct EvalTier {
   }
 };
 
-__global__ void lookup_cached_embedding_rows_kernel(
+__device__ __forceinline__ int eval_range_table(const int64_t *ranges, int tables,
+                                                int64_t i, int64_t base, int lane, int64_t stride);
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+// Leave enough resident warps to cover cache-hit probe latency on Hopper.
+constexpr int kMinCacheEvalBlocks = 6;
+#else
+constexpr int kMinCacheEvalBlocks = 1;
+#endif
+
+template <bool Segmented, int CacheWidth = 0, int BackingWidth = 0>
+__global__ __launch_bounds__(256, kMinCacheEvalBlocks) void lookup_cached_embedding_rows_kernel(
     EvalTier primary, Table overflow, const int64_t *ovf_offsets, EvalTier backing,
     const uint64_t *keys, const int64_t *tids, const int64_t *num_valid,
-    int64_t capacity, int64_t word_bytes, uint8_t *output, bool *missing, bool *hits) {
+    int64_t capacity, int64_t word_bytes, uint8_t *output, bool *missing, bool *hits,
+    const uint8_t *defaults, int64_t default_stride, int tables, int64_t range_stride) {
   const int lane = threadIdx.x % kEvalLanes;
   const int64_t i = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / kEvalLanes;
-  if (i >= counted_limit(num_valid, capacity)) return;
+  auto live = counted_limit(num_valid, capacity);
+  int64_t tid;
+  if constexpr (Segmented) {
+    const int warp_lane = threadIdx.x & 31;
+    const int64_t warp_begin = i - warp_lane / kEvalLanes;
+    live = min(live, tids[tables * range_stride]);
+    if (warp_begin >= live) return;
+    // Each warp handles four adjacent keys. Keep the full warp active for
+    // the ballot before dropping out-of-prefix eight-lane groups.
+    tid = eval_range_table(tids, tables, i, warp_begin, warp_lane, range_stride);
+  }
+  if (i >= live) return;
+  if constexpr (!Segmented) tid = tids[i];
   const auto key = keys[i];
-  const auto tid = tids[i];
   const auto hash = Table::hash(key);
   const bool valid = Table::BucketType::is_valid(key);
-  int64_t row = valid ? primary.find(key, hash, tid, overflow, ovf_offsets) : -1;
+  int64_t row = valid ? primary.find<CacheWidth, 3 * CacheWidth>(key, hash, tid, overflow, ovf_offsets) : -1;
   const bool hit = row >= 0;
   if (hits && !lane) hits[i] = hit;
-  if (!hit && valid) row = backing.find(key, hash, tid);
-  if (!lane) missing[i] = row < 0;
-  if (row < 0) return;
-  auto *dst = output + i * primary.emb_dim * word_bytes;
-  // Keep each tier's layout in registers; taking the address of a selected
-  // kernel-argument struct can spill it to thread-local memory.
-  if (hit) primary.copy(tid, row, word_bytes, dst, lane);
-  else backing.copy(tid, row, word_bytes, dst, lane);
+  if (!hit && valid) row = backing.find<BackingWidth>(key, hash, tid);
+  if (missing && !lane) missing[i] = row < 0;
+  const uint8_t *src = nullptr;
+  int64_t bytes;
+  if (hit) {
+    src = primary.address(tid, row, word_bytes);
+    bytes = primary.width(tid, word_bytes);
+  } else if (row >= 0) {
+    src = backing.address(tid, row, word_bytes);
+    bytes = backing.width(tid, word_bytes);
+  } else {
+    if (!defaults) return;
+    src = defaults + tid * default_stride;
+    bytes = primary.emb_dim * word_bytes;
+  }
+  copy_cache_region(src, output + i * primary.emb_dim * word_bytes, bytes, lane, kEvalLanes);
 }
 
 // Most warps lie inside one table. For up to 32 tables, each lane reads
@@ -182,23 +210,6 @@ __global__ void lookup_hbm_embedding_rows_kernel(
       copy_cache_region(reinterpret_cast<const uint8_t *>(addr), dst, width,
                         lane % kEvalLanes, kEvalLanes);
     }
-  }
-}
-
-// Look at one flag per lane and cooperate only on rows missing from both tiers.
-// The common all-hit case reads a contiguous byte mask and performs no stores.
-__global__ void fill_missing_eval_rows(
-    const bool *missing, const int64_t *tids, const int64_t *count, int64_t n,
-    const uint8_t *defaults, int64_t default_stride, uint8_t *out, int64_t row_bytes) {
-  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int lane = threadIdx.x & 31;
-  const int64_t live = counted_limit(count, n);
-  unsigned todo = __ballot_sync(0xffffffff, i < live && missing[i]);
-  while (todo) {
-    const int64_t row = i - lane + __ffs(todo) - 1;
-    const auto *src = defaults + (default_stride ? tids[row] * default_stride : 0);
-    copy_cache_region(src, out + row * row_bytes, row_bytes, lane, 32);
-    todo &= todo - 1;
   }
 }
 
@@ -342,7 +353,6 @@ std::tuple<at::Tensor, CacheOptionalTensor, CacheOptionalTensor> lookup_embeddin
   }
   TORCH_CHECK(table_rows.numel() == (tids ? keys.numel() : tables + 1),
               "invalid table id or range length");
-  TORCH_CHECK(!table_ranges || !backing_map, "table ranges require a single storage tier");
   const auto primary = eval_tier(primary_map, device, tables);
   const auto dtype = std::get<5>(std::get<1>(primary_map));
   EvalTier backing{};
@@ -379,7 +389,7 @@ std::tuple<at::Tensor, CacheOptionalTensor, CacheOptionalTensor> lookup_embeddin
     default_ptr = static_cast<const uint8_t *>(defaults->data_ptr());
     default_stride = defaults->size(0) == 1 ? 0 : primary.emb_dim * output.element_size();
   }
-  if (backing_map || !defaults) {
+  if (!defaults) {
     missing = at::empty_like(keys, keys.options().dtype(at::kBool));
   }
   auto *misses = missing ? missing->data_ptr<bool>() : nullptr;
@@ -393,14 +403,22 @@ std::tuple<at::Tensor, CacheOptionalTensor, CacheOptionalTensor> lookup_embeddin
     const auto *table_ids = table_rows.data_ptr<int64_t>();
     auto *out = static_cast<uint8_t *>(output.data_ptr());
     if (backing_map) {
-      lookup_cached_embedding_rows_kernel<<<blocks, threads, 0, stream>>>(
-          primary, overflow, ovf_offsets, backing, input, table_ids, count, n,
-          output.element_size(), out, misses, hits ? hits->data_ptr<bool>() : nullptr);
-      if (defaults) {
-        DEMB_CUDA_KERNEL_LAUNCH_CHECK();
-        fill_missing_eval_rows<<<(n + threads - 1) / threads, threads, 0, stream>>>(
-            misses, table_ids, count, n, default_ptr, default_stride, out,
-            primary.emb_dim * output.element_size());
+      const auto launch = [&](auto segmented, auto fixed_capacity) {
+        constexpr bool from_ranges = decltype(segmented)::value;
+        constexpr bool normal_cache = decltype(fixed_capacity)::value;
+        lookup_cached_embedding_rows_kernel<from_ranges, normal_cache ? 1024 : 0, normal_cache ? 128 : 0>
+            <<<blocks, threads, 0, stream>>>(
+            primary, overflow, ovf_offsets, backing, input, table_ids, count, n,
+            output.element_size(), out, misses, hits ? hits->data_ptr<bool>() : nullptr,
+            default_ptr, default_stride, tables, table_rows.stride(0));
+      };
+      if (table_ranges && ovf_offsets && primary.table.bucket_capacity_ == 1024 &&
+          backing.table.bucket_capacity_ == 128 && overflow.bucket_capacity_ == 3072) {
+        launch(std::true_type{}, std::true_type{});
+      } else if (table_ranges) {
+        launch(std::true_type{}, std::false_type{});
+      } else {
+        launch(std::false_type{}, std::false_type{});
       }
     } else {
       TORCH_CHECK(!overflow_map, "direct HBM lookup expects a single map");

@@ -262,7 +262,8 @@ def test_mapped_eval_reads_each_tier_and_uses_table_defaults(hybrid, optimizer, 
 
 @pytest.mark.parametrize("tables,range_stride", [(1, 3), (7, 1), (7, 5), (41, 3)])
 @pytest.mark.parametrize("shared_default,live,bound", [(True, 81, None), (False, 40, 59), (False, 17, 8), (False, 0, 90)])
-def test_hbm_eval_compact_ranges(tables, range_stride, shared_default, live, bound):
+@pytest.mark.parametrize("two_tiers", [False, True])
+def test_hbm_eval_compact_ranges(tables, range_stride, shared_default, live, bound, two_tiers):
     device = torch.device("cuda")
     lengths = [0] * tables
     if tables == 1:
@@ -289,29 +290,43 @@ def test_hbm_eval_compact_ranges(tables, range_stride, shared_default, live, bou
     count = torch.tensor([live], device=device)
     defaults = (torch.arange(24 * (1 if shared_default else tables), device=device, dtype=torch.float32)
                 .view(-1, 24).add_(-500))
-    common = [(maps, layout), None, None, count, bound, False]
+    backing = None
+    if two_tiers:
+        other = get_scored_table([128] * tables, bucket_capacity=128, use_rows=True)
+        other.insert(torch.full_like(active, 887), active, score)
+        values = [buf + 17 for buf in payloads]
+        other_ptrs = torch.tensor([buf.data_ptr() for buf in values], device=device)
+        backing = ((other.table_storage_, other.table_bucket_offsets_, 128, other.rows_,
+                    other.num_scores_, other.table_global_capacities_), (other_ptrs, *layout[1:]))
+    common = [(maps, layout), None, backing, count, bound, two_tiers]
     n = min(81, live, len(keys) if bound is None else bound)
-    actual, missing, _ = lookup_embedding_rows(keys, None, *common, defaults, table_ranges=ranges)
+    actual, missing, hits = lookup_embedding_rows(keys, None, *common, defaults, table_ranges=ranges)
+    if two_tiers:
+        torch.testing.assert_close(hits[:n], keys[:n] == 19)
     expected, _, _ = lookup_embedding_rows(keys, tids, *common, defaults)
     assert missing is None
     for i in range(n):
-        width = int(dims[tids[i]]) if int(keys[i]) == 19 else 24
+        width = int(dims[tids[i]]) if int(keys[i]) == 19 or (two_tiers and int(keys[i]) == 887) else 24
         torch.testing.assert_close(actual[i, :width], expected[i, :width], atol=0, rtol=0)
     # With no default tensor, preserve the original-order missing flags. A
     # capacity suffix after the final range can contain arbitrary values.
     _, missing, _ = lookup_embedding_rows(keys, None, *common, table_ranges=ranges)
-    torch.testing.assert_close(missing[:n], keys[:n] != 19)
+    expected_missing = keys[:n] != 19
+    if two_tiers:
+        expected_missing &= keys[:n] != 887
+    torch.testing.assert_close(missing[:n], expected_missing)
 
 
-def test_eval_ranges_falls_back_for_custom_initializer():
+@pytest.mark.parametrize("cached", [False, True])
+def test_eval_ranges_falls_back_for_custom_initializer(cached):
     from dynamicemb.key_value_table import eval_lookup
 
     options = [
         DynamicEmbTableOptions(
             dim=128, index_type=torch.int64, embedding_dtype=torch.float32,
             device_id=torch.cuda.current_device(), max_capacity=4096,
-            bucket_capacity=128, local_hbm_for_values=2**23,
-            score_strategy=DynamicEmbScoreStrategy.NO_EVICTION, caching=False,
+            bucket_capacity=128, local_hbm_for_values=2**19 if cached else 2**23,
+            score_strategy=DynamicEmbScoreStrategy.TIMESTAMP, caching=cached,
         )
         for _ in range(2)
     ]
@@ -321,6 +336,9 @@ def test_eval_ranges_falls_back_for_custom_initializer():
         optimizer=EmbOptimType.SGD,
     ).eval()
     model._storage.training = False
+    if cached:
+        assert model._cache is not None
+        model._cache.training = False
     keys = torch.tensor([11, 11, 21, 27, 9999, 9999], device="cuda")
     ranges = torch.tensor([0, 2, 4], device="cuda")
 
@@ -330,9 +348,14 @@ def test_eval_ranges_falls_back_for_custom_initializer():
         assert tids[selected].tolist() == [0, 0, 1, 1]
         buffer[selected] = (keys[selected] + tids[selected] * 100 + selected).float()[:, None]
 
-    out = eval_lookup(model._storage, keys, None, init, table_ranges=ranges,
+    out = eval_lookup(model._storage, keys, None, init, cache=model._cache, table_ranges=ranges,
                       num_valid=torch.tensor([8], device="cuda"), host_num_valid=5)
     torch.testing.assert_close(out[:4], torch.tensor([11.,12.,123.,130.], device="cuda")[:,None].expand(-1,128))
+    if cached:
+        model.set_record_cache_metrics(True)
+        eval_lookup(model._storage, keys, None, model._eval_initializer, cache=model._cache,
+                    table_ranges=ranges, num_valid=torch.tensor([8], device="cuda"), host_num_valid=5)
+        assert model._cache.cache_metrics[:2].tolist() == [4, 0]
 
 
 def test_mapped_eval_converts_host_values_for_mixed_dtype_hybrid():

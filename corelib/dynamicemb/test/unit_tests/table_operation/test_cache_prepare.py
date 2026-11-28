@@ -477,29 +477,30 @@ def test_pinned_pool_rows(dim, mode, weighted):
     "dtype,host_n,device_n",
     [(torch.float32, None, 8), (torch.float16, 8, 9), (torch.uint8, 9, 8)],
 )
-def test_eval_lookup_copies_final_rows(dtype, host_n, device_n):
+@pytest.mark.parametrize("cache_width", [128, 1024])
+def test_eval_lookup_copies_final_rows(dtype, host_n, device_n, cache_width):
     from dynamicemb_extensions import flagged_compact, lookup_embedding_rows
 
     args, backing_buffers, _, backing, _ = _fixture(dtype)
     _, _, _, backing_map, backing_layout, _, _ = args
     # Fill and pin a whole main bucket, then place another key in overflow.
     cache = get_scored_table(
-        capacity=[128, 128], bucket_capacity=128, key_type=torch.int64,
+        capacity=[cache_width] * 2, bucket_capacity=cache_width, key_type=torch.int64,
         score_specs=[ScoreSpec(name="score", policy=ScorePolicy.ACCUMULATE)],
         enable_overflow=True,
     )
     const = ScoreArg("score", None, ScorePolicy.CONST)
-    resident = torch.arange(1, 129, device="cuda")
+    resident = torch.arange(1, cache_width + 1, device="cuda")
     second = torch.ones_like(resident)
     cache.increment_counter(cache.insert(resident, second, const), second)
     overflow_slot, *_ = cache.insert_and_evict_with_counter_and_overflow(
-        _ids([900]), _ids([1]), ScoreArg("score", _ids([1]), ScorePolicy.ASSIGN)
+        _ids([9000]), _ids([1]), ScoreArg("score", _ids([1]), ScorePolicy.ASSIGN)
     )
-    assert overflow_slot.item() >= 128
+    assert overflow_slot.item() >= cache_width
     counts_before = cache._ref_counter.clone()
     widths = [9, 12]
     cache_buffers = [
-        torch.arange(512 * w, device="cuda").reshape(512, w).to(dtype) for w in widths
+        torch.arange(4 * cache_width * w, device="cuda").reshape(-1, w).to(dtype) for w in widths
     ]
     cache_layout = (_ids([b.data_ptr() for b in cache_buffers]), *backing_layout[1:])
     cache_map = (
@@ -510,7 +511,7 @@ def test_eval_lookup_copies_final_rows(dtype, host_n, device_n):
         cache.overflow_table_storage_, cache.overflow_bucket_capacity_,
         cache.overflow_output_offsets_,
     )
-    keys = _ids([12, 900, 12, 12, 13, 11, 899, 900, 999])
+    keys = _ids([12, 9000, 12, 12, 13, 11, 8999, 9000, 999])
     # The last table ID is deliberately invalid and outside the live prefix.
     tids = _ids([0, 1, 1, 1, 0, 0, 1, 1, 99999])
     values, missing, hits = lookup_embedding_rows(
@@ -524,6 +525,18 @@ def test_eval_lookup_copies_final_rows(dtype, host_n, device_n):
     )
     assert no_mask is None
     assert torch.equal(filled_hits[:8], hits[:8])
+    order = torch.argsort(tids[:8], stable=True)
+    grouped = torch.cat((keys[order], keys[8:]))
+    ranges = _ids([0, -5, 3, -7, 8])[::2]
+    ranged, mask, ranged_hits = lookup_embedding_rows(
+        grouped, None, (cache_map, cache_layout), overflow, (backing_map, backing_layout),
+        _ids([device_n]), host_n, True, defaults, ranges,
+    )
+    assert mask is None
+    assert torch.equal(ranged_hits[:8], hits[order])
+    for j, i in enumerate(order.tolist()):
+        width = 4 if missing[i] else [3, 4][tids[i].item()]
+        assert torch.equal(ranged[j, :width], filled[i, :width])
     for i in range(8):
         tid = tids[i].item()
         if missing[i]:

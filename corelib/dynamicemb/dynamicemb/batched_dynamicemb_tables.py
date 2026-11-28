@@ -1250,8 +1250,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 if self.common_D is None or self.D_offsets_t is not None:
                     raise ValueError("sequence lookup requires a uniform embedding dimension")
                 if (
-                    type(self._storage) is DynamicEmbStorage
-                    and self._cache is None
+                    batch_size > 0
                     and len(self.table_offsets_in_feature) == self.feature_num + 1
                 ):
                     # One table starts at every feature. The jagged offsets already

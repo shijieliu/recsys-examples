@@ -4790,13 +4790,16 @@ def _readonly_eval_states(storage):
     return primary, backing
 
 
+def _eval_range_count(ranges, num_valid):
+    end = ranges[-1:]
+    return end if num_valid is None else torch.minimum(end, num_valid.reshape(1))
+
+
 def _expand_eval_ranges(ranges, capacity, num_valid):
     # Generic storage and custom initializers consume one table ID per key.
     # The final boundary excludes padded keys from those consumers.
     table_ids = expand_table_ids_cuda(ranges.contiguous(), capacity)
-    end = ranges[-1:]
-    count = end if num_valid is None else torch.minimum(end, num_valid.reshape(1))
-    return table_ids, count
+    return table_ids, _eval_range_count(ranges, num_valid)
 
 
 _MIN_GROUPED_HOST_EVAL_KEYS = 262144
@@ -4814,13 +4817,14 @@ def _eval_lookup_storage(
 ) -> torch.Tensor:
     state, backing = _readonly_eval_states(storage)
     defaults = initializer._eval_rows if type(initializer) is ConstantInitializer else None
-    if table_ids is None and (state is None or backing is not None or defaults is None):
+    if table_ids is None and (state is None or defaults is None):
         table_ids, num_valid = _expand_eval_ranges(table_ranges, keys.numel(), num_valid)
     if state is not None:
         # Order large mapped-host reads by physical row. A single fetch can
         # serve every occurrence without materializing another embedding buffer.
         group_host_rows = (
             table_ids is None
+            and backing is None
             and state.uniform_value_shape
             and state.emb_dim * state.emb_dtype.itemsize == 512
             and not state.tables[0].is_device_buffer()
@@ -4870,11 +4874,12 @@ def _eval_lookup_cached(
     cache: Cache,
     storage: Storage,
     keys: torch.Tensor,
-    table_ids: torch.Tensor,
+    table_ids: Optional[torch.Tensor],
     initializer: Callable,
     num_valid: Optional[torch.Tensor] = None,
     *,
     host_num_valid: Optional[int] = None,
+    table_ranges: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if (
         isinstance(cache, DynamicEmbCache)
@@ -4893,12 +4898,18 @@ def _eval_lookup_cached(
         # Both tiers are read-only. Probe backing only on a cache miss and
         # copy each embedding directly into its final output row.
         keys = keys.contiguous()
-        table_ids = table_ids.contiguous()
+        defaults = initializer._eval_rows if type(initializer) is ConstantInitializer else None
+        if table_ids is None and defaults is None:
+            table_ids, num_valid = _expand_eval_ranges(table_ranges, keys.numel(), num_valid)
+        elif table_ids is None and cache._record_cache_metrics:
+            num_valid = _eval_range_count(table_ranges, num_valid)
+        elif table_ids is not None:
+            table_ids = table_ids.contiguous()
         embs, missing, hits = lookup_embedding_rows(
             keys.to(table.key_type), table_ids, _eval_row_map(cache._state),
             overflow, _eval_row_map(storage._state), num_valid, host_num_valid,
             cache._record_cache_metrics,
-            initializer._eval_rows if type(initializer) is ConstantInitializer else None,
+            defaults, table_ranges if table_ids is None else None,
         )
         if hits is not None:
             cache.record_lookup_metrics(hits, num_valid, host_num_valid)
@@ -4912,6 +4923,8 @@ def _eval_lookup_cached(
         initializer(embs, keys, num_missing, table_ids, positions)
         return embs
 
+    if table_ids is None:
+        table_ids, num_valid = _expand_eval_ranges(table_ranges, keys.numel(), num_valid)
     _, founds, cache_indices = cache.lookup(
         keys, table_ids, num_valid=num_valid, host_num_valid=host_num_valid
     )
@@ -5005,8 +5018,6 @@ def eval_lookup(
             host_num_valid=host_num_valid,
             table_ranges=table_ranges,
         )
-    if table_ids is None:
-        table_ids, num_valid = _expand_eval_ranges(table_ranges, keys.numel(), num_valid)
     return _eval_lookup_cached(
         cache,
         storage,
@@ -5015,4 +5026,5 @@ def eval_lookup(
         initializer,
         num_valid,
         host_num_valid=host_num_valid,
+        table_ranges=table_ranges,
     )
