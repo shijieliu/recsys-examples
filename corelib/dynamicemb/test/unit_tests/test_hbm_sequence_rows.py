@@ -351,7 +351,6 @@ def test_mapped_eval_converts_host_values_for_mixed_dtype_hybrid():
 
 @pytest.mark.parametrize("width,dtype,offset", [(128, torch.float32, 0), (13, torch.float16, 1)])
 def test_grouped_mapped_eval_reuses_hot_row_without_writing_optimizer_words(width, dtype, offset):
-    from dynamicemb_extensions import grouped_mapped_eval
 
     dev = torch.device("cuda")
     keys = torch.tensor([17, 29, 77, 17, 29, -1], device=dev)
@@ -362,11 +361,10 @@ def test_grouped_mapped_eval_reuses_hot_row_without_writing_optimizer_words(widt
     generator = torch.Generator().manual_seed(23)
     inputs = inputs[torch.randperm(inputs.numel(), generator=generator).to(dev)]
     n, live = inputs.numel() + 7, inputs.numel()
-    inverse = torch.full((n,), 9999, device=dev)
-    inverse[:live] = inputs
-    unique = torch.full((n,), -1, device=dev)
-    unique[:keys.numel()] = keys
-    ranges = torch.tensor([0, 3, 6], device=dev)
+    inputs = inputs[torch.argsort(tids[inputs], stable=True)]
+    queries = torch.full((n,), -1, device=dev)
+    queries[:live] = keys[inputs]
+    ranges = torch.tensor([0, int((tids[inputs] == 0).sum()), live], device=dev)
     table = get_scored_table([128, 128], bucket_capacity=128, use_rows=True)
     score = ScoreArg("timestamp", None, ScorePolicy.CONST)
     selected = [0, 1, 3, 4]
@@ -385,16 +383,19 @@ def test_grouped_mapped_eval_reuses_hot_row_without_writing_optimizer_words(widt
     defaults = torch.empty((2, width), dtype=dtype, device=dev)
     defaults[0].fill_(-31)
     defaults[1].fill_(-55)
-    result = grouped_mapped_eval(
-        unique, ranges, inverse, torch.tensor([live], device=dev), (mapping, layout), defaults
+    result, missing, hits = lookup_embedding_rows(
+        queries, None, (mapping, layout), None, None, torch.tensor([live + 4], device=dev),
+        n - 1, False, defaults, ranges, group_host_rows=True,
     )
+    assert missing is None and hits is None
     expected = torch.stack([
         torch.arange(width, device=dev, dtype=dtype) + (i + 1) * 32
         if i in selected else defaults[tids[i]] for i in range(6)
     ])
     torch.testing.assert_close(result[:live], expected[inputs], atol=0, rtol=0)
-    empty = grouped_mapped_eval(
-        unique, ranges, inverse, torch.tensor([0], device=dev), (mapping, layout), defaults
+    empty, _, _ = lookup_embedding_rows(
+        queries, None, (mapping, layout), None, None, torch.tensor([0], device=dev),
+        None, False, defaults, ranges, group_host_rows=True,
     )
     assert empty.shape == result.shape
 
@@ -422,24 +423,24 @@ def test_grouped_mapped_eval_public_sequence_respects_device_tail(monkeypatch):
     tids = torch.tensor([0, 1], device=dev)
     weights = torch.arange(512, device=dev, dtype=torch.float16).view(2, 256)
     model._storage.insert(q[[0, 5]], tids, weights)
-    grouped = kv.grouped_mapped_eval
+    lookup = kv.lookup_embedding_rows
     calls = []
 
     def capture(*args):
-        calls.append(args[0].shape)
-        return grouped(*args)
+        calls.append(args[-1])
+        return lookup(*args)
 
     monkeypatch.setattr(kv, "_MIN_GROUPED_HOST_EVAL_KEYS", 1)
-    monkeypatch.setattr(kv, "grouped_mapped_eval", capture)
+    monkeypatch.setattr(kv, "lookup_embedding_rows", capture)
     offsets = torch.tensor([0, 4, 8], device=dev)
     expected = torch.stack([
         weights[0], torch.full_like(weights[0], -1), weights[0], torch.full_like(weights[0], -1),
         torch.full_like(weights[0], -2), weights[1], torch.full_like(weights[0], -2), weights[1],
     ])
     torch.testing.assert_close(model(q, offsets), expected.float(), atol=0, rtol=0)
-    # The populated input capacity runs past the final device-side table
-    # boundary. Neither unique nor scatter may dereference that suffix.
+    # Device and table counts intersect. The inactive suffix is never copied.
     ranges = torch.tensor([0, 4, 7], device=dev)
-    limited = kv.eval_lookup(model._storage, q, None, model._eval_initializer, table_ranges=ranges)
+    limited = kv.eval_lookup(model._storage, q, None, model._eval_initializer,
+                             num_valid=torch.tensor([8], device=dev), table_ranges=ranges)
     torch.testing.assert_close(limited[:7], expected[:7], atol=0, rtol=0)
-    assert len(calls) == 2
+    assert calls == [True, True]
