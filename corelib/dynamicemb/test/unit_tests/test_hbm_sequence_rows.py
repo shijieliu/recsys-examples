@@ -387,7 +387,10 @@ def test_mapped_eval_converts_host_values_for_mixed_dtype_hybrid():
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("width,dtype,offset", [(128, torch.float32, 0), (13, torch.float16, 1)])
+@pytest.mark.parametrize("width,dtype,offset", [
+    (128, torch.float32, 0), (13, torch.float16, 1), (31, torch.bfloat16, 1),
+    (37, torch.float8_e4m3fn, 1), (512, torch.float8_e4m3fn, 1),
+])
 def test_grouped_mapped_eval_reuses_hot_row_without_writing_optimizer_words(width, dtype, offset):
 
     dev = torch.device("cuda")
@@ -410,27 +413,26 @@ def test_grouped_mapped_eval_reuses_hot_row_without_writing_optimizer_words(widt
     _, _, rows = table.lookup(keys[selected], tids[selected], score)
     stride = width + offset + 3
     buffers = [torch.zeros((128, stride), dtype=dtype, pin_memory=True) for _ in range(2)]
+    # Build the reference once, including any rounding in the stored format.
+    source_rows = (torch.arange(width, dtype=torch.float32)[None, :].remainder(127)
+                   + torch.arange(1, 7, dtype=torch.float32)[:, None] * 32).to(dtype)
     for item, row in zip(selected, rows.tolist()):
-        buffers[tids[item].item()][row, offset:offset + width].copy_(
-            torch.arange(width, dtype=dtype) + (item + 1) * 32
-        )
+        buffers[tids[item].item()][row, offset:offset + width].copy_(source_rows[item])
     ptrs = torch.tensor([buf[:, offset:].data_ptr() for buf in buffers], device=dev)
     layout = ptrs, None, None, width, stride, dtype
     mapping = (table.table_storage_, table.table_bucket_offsets_, 128, table.rows_,
                table.num_scores_, table.table_global_capacities_)
-    defaults = torch.empty((2, width), dtype=dtype, device=dev)
-    defaults[0].fill_(-31)
-    defaults[1].fill_(-55)
+    defaults = torch.tensor([-31, -55], dtype=torch.float32, device=dev)[:, None].expand(2, width).to(dtype).contiguous()
     result, missing, hits = lookup_embedding_rows(
         queries, None, (mapping, layout), None, None, torch.tensor([live + 4], device=dev),
         n - 1, False, defaults, ranges, group_host_rows=True,
     )
     assert missing is None and hits is None
-    expected = torch.stack([
-        torch.arange(width, device=dev, dtype=dtype) + (i + 1) * 32
-        if i in selected else defaults[tids[i]] for i in range(6)
-    ])
-    torch.testing.assert_close(result[:live], expected[inputs], atol=0, rtol=0)
+    expected = source_rows.to(dev).view(torch.uint8)
+    default_bytes = defaults.view(torch.uint8)
+    expected[2] = default_bytes[0]
+    expected[5] = default_bytes[1]
+    assert torch.equal(result[:live].view(torch.uint8), expected[inputs])
     empty, _, _ = lookup_embedding_rows(
         queries, None, (mapping, layout), None, None, torch.tensor([0], device=dev),
         None, False, defaults, ranges, group_host_rows=True,

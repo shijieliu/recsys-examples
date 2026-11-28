@@ -21,6 +21,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include "table_operation/kernels.cuh"
 #include <c10/cuda/CUDAGuard.h>
 #include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_select.cuh>
 
 namespace dyn_emb {
 namespace {
@@ -229,39 +230,69 @@ __device__ void fan_out_row(const T *src, T *out, int64_t width,
   }
 }
 
-template <bool Continuation>
-__global__ void fan_out_mapped_eval_rows(
-    const int64_t *addresses, const int *ordinals, int n, int64_t width,
-    uint8_t *out) {
+// Each warp streams the compact sequence of distinct host addresses and
+// writes exactly one complete embedding to its first final output position.
+template <bool Fixed512>
+__global__ void read_mapped_eval_anchors(const int64_t *sources, const int *destinations,
+                                         const int *count, uint8_t *out, int64_t row_bytes) {
+  constexpr int warps = 4;
+  const int n = *count;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  for (int64_t i = int64_t(blockIdx.x) * warps + warp; i < n; i += int64_t(gridDim.x) * warps) {
+    const auto address = sources[i];
+    if (address) {
+      const auto *src = reinterpret_cast<const uint8_t *>(address);
+      if constexpr (Fixed512) {
+        auto *dst = reinterpret_cast<uint4 *>(out) + int64_t(destinations[i]) * 32;
+        if (!(address & 15)) dst[lane] = reinterpret_cast<const uint4 *>(src)[lane];
+        else copy_cache_region(src, reinterpret_cast<uint8_t *>(dst), 512, lane, 32);
+      } else {
+        auto *dst = out + int64_t(destinations[i]) * row_bytes;
+        copy_cache_region(src, dst, row_bytes, lane, 32);
+      }
+    }
+  }
+}
+
+// The leaders are already present in their final GPU rows. Each warp fills
+// up to 32 duplicate destinations from its leader, and gives the next tile
+// independent work for a long run. No mapped value is read here.
+template <bool Fixed512>
+__global__ void distribute_mapped_eval_anchors(
+    const int64_t *addresses, const int *ordinals, int n, uint8_t *out, int64_t row_bytes) {
   const int lane = threadIdx.x & 31;
-  const int64_t warp = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
-  const int64_t i = Continuation ? warp * 32 : warp;
+  const int64_t i = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   if (i >= n) return;
   const auto address = addresses[i];
   if (!address) return;
-  const bool same = i > 0 && addresses[i - 1] == address;
-  if (same != Continuation) return;
-  const uint8_t *src = reinterpret_cast<const uint8_t *>(address);
-  if constexpr (Continuation) {
-    // A hot row can span many tiles. Only the first tile fetches it across
-    // PCIe. Independent continuation warps use its published final GPU row.
+  const bool head = !i || addresses[i - 1] != address;
+  if (!head && (i & 31)) return;
+  const int64_t first = i + int(head);
+  if (first >= n || (first >> 5) != (i >> 5) || addresses[first] != address) return;
+  int64_t anchor = i;
+  if (!head) {
     int64_t left = 0, right = i - 1;
     while (left < right) {
       const int64_t mid = left + (right - left) / 2;
       if (addresses[mid] < address) left = mid + 1;
       else right = mid;
     }
-    src = out + int64_t(ordinals[left]) * width;
+    anchor = left;
   }
-  const int64_t q = i + lane;
-  const bool match = q < n && (q >> 5) == (i >> 5) && addresses[q] == address;
-  const int copies = __popc(__ballot_sync(0xffffffff, match));
-  const int dest = match ? ordinals[q] : 0;
-  if (!(reinterpret_cast<uintptr_t>(src) % 16) && !(width % 16)) {
-    fan_out_row(reinterpret_cast<const uint4 *>(src), reinterpret_cast<uint4 *>(out),
-                width / 16, dest, copies, lane);
+  const int64_t q = first + lane;
+  const bool same = q < n && (q >> 5) == (i >> 5) && addresses[q] == address;
+  const int copies = __popc(__ballot_sync(0xffffffff, same));
+  const int dest = same ? ordinals[q] : 0;
+  const int64_t source_row = ordinals[anchor];
+  if constexpr (Fixed512) {
+    auto *vectors = reinterpret_cast<uint4 *>(out);
+    fan_out_row(vectors + source_row * 32, vectors, 32, dest, copies, lane);
+  } else if (!(row_bytes % 16)) {
+    auto *vectors = reinterpret_cast<uint4 *>(out);
+    const auto width = row_bytes / 16;
+    fan_out_row(vectors + source_row * width, vectors, width, dest, copies, lane);
   } else {
-    fan_out_row(src, out, width, dest, copies, lane);
+    fan_out_row(out + source_row * row_bytes, out, row_bytes, dest, copies, lane);
   }
 }
 
@@ -269,26 +300,41 @@ void copy_grouped_eval_rows(const at::Tensor &addresses, const at::Tensor &ordin
                             int64_t n, int64_t row_bytes, uint8_t *out, cudaStream_t stream) {
   auto sorted = at::empty_like(addresses);
   auto positions = at::empty_like(ordinals);
-  size_t bytes = 0;
-  auto sort = [&](void *storage) {
-    return cub::DeviceRadixSort::SortPairs(storage, bytes, addresses.data_ptr<int64_t>(),
-        sorted.data_ptr<int64_t>(), ordinals.data_ptr<int>(), positions.data_ptr<int>(),
-        n, 0, 64, stream);
+  auto count = at::empty({1}, ordinals.options());
+  size_t sort_bytes = 0, select_bytes = 0;
+  auto sort = [&](void *scratch) {
+    return cub::DeviceRadixSort::SortPairs(
+        scratch, sort_bytes, addresses.data_ptr<int64_t>(), sorted.data_ptr<int64_t>(),
+        ordinals.data_ptr<int>(), positions.data_ptr<int>(), n, 0, 64, stream);
+  };
+  // The pre-sort descriptors are free to hold the first pair of each run.
+  auto select = [&](void *scratch) {
+    return cub::DeviceSelect::UniqueByKey(
+        scratch, select_bytes, sorted.data_ptr<int64_t>(), positions.data_ptr<int>(),
+        addresses.data_ptr<int64_t>(), ordinals.data_ptr<int>(), count.data_ptr<int>(),
+        static_cast<int>(n), stream);
   };
   C10_CUDA_CHECK(sort(nullptr));
-  auto tmp = at::empty({int64_t(bytes)}, addresses.options().dtype(at::kByte));
+  C10_CUDA_CHECK(select(nullptr));
+  auto tmp = at::empty({int64_t(std::max(sort_bytes, select_bytes))}, addresses.options().dtype(at::kByte));
   C10_CUDA_CHECK(sort(tmp.data_ptr()));
-  constexpr int threads = 256;
-  const int64_t blocks = (n + threads - 1) / threads;
-  const int64_t first_blocks = (int64_t(n) * 32 + threads - 1) / threads;
-  fan_out_mapped_eval_rows<false><<<first_blocks, threads, 0, stream>>>(
-      sorted.data_ptr<int64_t>(), positions.data_ptr<int>(), n, row_bytes,
-      out);
-  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
-  fan_out_mapped_eval_rows<true><<<blocks, threads, 0, stream>>>(
-      sorted.data_ptr<int64_t>(), positions.data_ptr<int>(), n, row_bytes,
-      out);
-  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  C10_CUDA_CHECK(select(tmp.data_ptr()));
+
+  // Each of four warps handles a distinct row. One block per SM keeps
+  // steady requests in flight across the host link without rereading a row.
+  const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  const int copy_blocks = std::min<int64_t>(sms, (n + 3) / 4);
+  auto launch = [&](auto fixed) {
+    constexpr bool fixed512 = decltype(fixed)::value;
+    read_mapped_eval_anchors<fixed512><<<copy_blocks, 128, 0, stream>>>(
+        addresses.data_ptr<int64_t>(), ordinals.data_ptr<int>(), count.data_ptr<int>(), out, row_bytes);
+    DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    distribute_mapped_eval_anchors<fixed512><<<(n + 7) / 8, 256, 0, stream>>>(
+        sorted.data_ptr<int64_t>(), positions.data_ptr<int>(), n, out, row_bytes);
+    DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  };
+  if (row_bytes == 512) launch(std::true_type{});
+  else launch(std::false_type{});
 }
 
 void check_vector(const at::Tensor &t, at::Device device, at::ScalarType dtype,
