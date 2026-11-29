@@ -179,17 +179,28 @@ static void table_lookup_with_overflow_single_score(
     auto ovf_table = Table(reinterpret_cast<uint8_t *>(ovf_storage.data_ptr()),
                            ovf_num_buckets, ovf_bucket_capacity, num_scores);
 
-    // Segmented cache prefetch scans a full bucket with one warp per key.
-    constexpr int probe_group = CachePrefetch ? 32 : 1;
-    constexpr int keys_per_block = BLOCK_SIZE / probe_group;
     DISPATCH_SCORE_POLICY(policy_type, PolicyTypeV, [&] {
-      table_lookup_kernel<Table, probe_group, PolicyTypeV, true, CachePrefetch>
-          <<<(num_total + keys_per_block - 1) / keys_per_block,
-             BLOCK_SIZE, 0, stream>>>(
-              table, table_bucket_offsets_ptr, num_total, keys_ptr,
-              table_ids_ptr, founds_ptr, indices_ptr, score_input_ptr,
-              score_output_ptr, ovf_table, ovf_output_offsets_ptr,
-              num_valid_ptr, cache);
+      const auto launch = [&](auto lanes) {
+        constexpr int group = decltype(lanes)::value;
+        constexpr int keys_per_block = BLOCK_SIZE / group;
+        table_lookup_kernel<Table, group, PolicyTypeV, true, CachePrefetch>
+            <<<(num_total + keys_per_block - 1) / keys_per_block,
+               BLOCK_SIZE, 0, stream>>>(
+                table, table_bucket_offsets_ptr, num_total, keys_ptr,
+                table_ids_ptr, founds_ptr, indices_ptr, score_input_ptr,
+                score_output_ptr, ovf_table, ovf_output_offsets_ptr,
+                num_valid_ptr, cache);
+      };
+      if constexpr (CachePrefetch) {
+        // Four independent probes per warp increase the number of outstanding
+        // bucket reads. Keep the full warp for short and nonstandard batches.
+        if (bucket_capacity == 1024 && ovf_bucket_capacity == 3072 && num_total >= 4096)
+          launch(std::integral_constant<int, 8>{});
+        else
+          launch(std::integral_constant<int, 32>{});
+      } else {
+        launch(std::integral_constant<int, 1>{});
+      }
     });
   });
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();

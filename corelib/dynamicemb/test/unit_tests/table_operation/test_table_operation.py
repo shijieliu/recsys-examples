@@ -1438,7 +1438,9 @@ def test_lookup_in_cache_matches_lookup_and_pin(host_n, device_n, policy, n):
 @pytest.mark.parametrize("early_empty,overflow", [(False, False), (False, True), (True, False), (True, True)])
 @pytest.mark.parametrize("empty_tag,second_wave", [(False, False), (False, True), (True, True)])
 @pytest.mark.parametrize("policy", [ScorePolicy.CONST, ScorePolicy.ASSIGN, ScorePolicy.ACCUMULATE])
-def test_cache_lookup_packed_probe_order(early_empty, overflow, empty_tag, second_wave, policy):
+@pytest.mark.parametrize("capacity,byte_offset", [(5, 0), (4097, 0), (4097, 8)])
+def test_cache_lookup_packed_probe_order(early_empty, overflow, empty_tag, second_wave, policy,
+                                        capacity, byte_offset):
     from dynamicemb.key_ownership import murmur3_fmix64
 
     def digest(key):
@@ -1455,6 +1457,9 @@ def test_cache_lookup_packed_probe_order(early_empty, overflow, empty_tag, secon
     collision = next(k for k in range(target + 1, target + 100000) if digest(k) == digest(target))
     table = get_scored_table([1024], bucket_capacity=1024, enable_overflow=True)
     main = table.table_storage_
+    if byte_offset:
+        storage = main.new_empty(main.numel() + byte_offset)
+        main = storage[byte_offset:].copy_(main)
     slot = 515 if second_wave else 3
     contents = [-2] * 1024
     contents[slot - 3], contents[slot], contents[1008] = -1, target, collision
@@ -1474,16 +1479,19 @@ def test_cache_lookup_packed_probe_order(early_empty, overflow, empty_tag, secon
         backing[:8 * cap].view(torch.int64)[ovf_slot] = target
         backing[8 * cap + ovf_slot] = digest(target)
 
-    keys = torch.tensor([target, -1, -2, -3, target], device="cuda")
+    # Four adjacent groups take different paths. The large allocation also
+    # exercises the subwarp launch with a short live prefix on the device.
+    keys = torch.full((capacity,), target, device="cuda", dtype=torch.int64)
+    keys[:4] = keys.new_tensor([-1, -2, -3, target])
     value = None if policy == ScorePolicy.CONST else torch.full_like(keys, 91)
     miss, slots, tids = lookup_in_cache(
         keys, keys.new_tensor([0, 4]), main, table.table_bucket_offsets_, 1024,
         table._ref_counter, backing, cap, table.overflow_output_offsets_,
-        value, policy, num_scores=1, num_valid=keys.new_tensor([4]), host_num_valid=4,
+        value, policy, num_scores=1, num_valid=keys.new_tensor([4]), host_num_valid=capacity,
     )
     expected = slot if not early_empty else 1024 + ovf_slot if overflow else -1
-    assert slots[:4].tolist() == [expected, -1, -1, -1]
-    assert miss[:4].tolist() == [expected < 0, True, True, True]
+    assert slots[:4].tolist() == [-1, -1, -1, expected]
+    assert miss[:4].tolist() == [True, True, True, expected < 0]
     assert tids[:4].tolist() == [0] * 4
     assert int(table._ref_counter.sum()) == int(expected >= 0)
     if expected >= 0:

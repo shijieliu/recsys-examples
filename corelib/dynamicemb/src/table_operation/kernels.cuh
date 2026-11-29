@@ -172,8 +172,8 @@ __device__ __forceinline__ uint32_t pack_probe_candidates(
   return packed;
 }
 
-// Each lane reads 16 adjacent digests. Training uses a full warp for one
-// key. Evaluation uses independent eight-lane groups for four keys per warp.
+// Each lane reads 16 adjacent digests. The group may occupy part of a warp,
+// allowing different groups to look up independent keys.
 // Within a group, the earliest lane with a match or empty slot wins.
 template <int Width, int Lanes, typename Bucket>
 __device__ __forceinline__ int find_packed_cache_slot(
@@ -209,7 +209,7 @@ __device__ __forceinline__ int find_packed_cache_slot(
       }
       flags &= flags - 1;
     }
-    const unsigned stopped = __ballot_sync(mask, stop);
+    const unsigned stopped = __ballot_sync(mask, stop) & mask;
     if (stopped) return __shfl_sync(mask, result, __ffs(stopped) - 1);
   }
   return -1;
@@ -292,8 +292,8 @@ __global__ void table_lookup_kernel(
   using Bucket = typename Table::BucketType;
   using Iter = typename Bucket::Iterator;
 
-  constexpr bool cooperative = CachePrefetch && ProbingGroupSize == 32;
-  constexpr int group = cooperative ? 32 : 1;
+  constexpr bool cooperative = CachePrefetch && ProbingGroupSize > 1;
+  constexpr int group = cooperative ? ProbingGroupSize : 1;
   const bool leader = threadIdx.x % group == 0;
   auto tid = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / group;
   int64_t n = counted_limit(num_valid, batch);
@@ -344,15 +344,19 @@ __global__ void table_lookup_kernel(
     bool checked_overflow = false;
     Iter overflow_slot = -1;
     if constexpr (cooperative) {
-      iter = bucket.capacity() == 1024 ? find_packed_cache_slot<1024, 32>(bucket, key, hashcode)
-                                       : cache_warp_find<false>(bucket, key, hashcode);
+      // Byte views of a valid table may start eight bytes into an allocation.
+      const bool packed = bucket.capacity() == 1024 &&
+                          (reinterpret_cast<uintptr_t>(bucket.digests(0)) & 15) == 0;
+      iter = packed ? find_packed_cache_slot<1024, group>(bucket, key, hashcode)
+                    : cache_warp_find<false, false, group>(bucket, key, hashcode);
       found = iter >= 0;
       if (!found) {
-        overflow_slot = cache_warp_find<true>(ovf_table[t_id], key, hashcode);
+        overflow_slot = cache_warp_find<true, false, group>(ovf_table[t_id], key, hashcode);
         checked_overflow = true;
       }
       if (!leader) continue;
     } else if (!EnableOverflow && !CachePrefetch &&
+               (reinterpret_cast<uintptr_t>(bucket.digests(0)) & 15) == 0 &&
                (bucket.capacity() == 128 || bucket.capacity() == 1024)) {
       // Only the probe changes. A scored hit still takes the slot lock below.
       iter = bucket.capacity() == 128 ? find_packed_slot<128>(bucket, key, hashcode, nullptr)
