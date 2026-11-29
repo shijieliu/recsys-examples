@@ -201,7 +201,8 @@ def test_dense_reservation_evicts_oldest_unpinned_rows(monkeypatch):
 @pytest.mark.parametrize(
     ("num_misses", "scores"),
     [(8, "ascending"), (96, "ascending"), (31, "equal"),
-     (31, "shared_bits"), (31, "wide"), (31, "cross_word")],
+     (31, "shared_bits"), (31, "wide"), (31, "cross_word"),
+     (32, "window32"), (32, "window128"), (32, "window129")],
 )
 def test_sparse_cache_reservation_keeps_oldest_unpinned_order(monkeypatch, num_misses, scores):
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
@@ -228,12 +229,21 @@ def test_sparse_cache_reservation_keeps_oldest_unpinned_order(monkeypatch, num_m
         score = ((score % 3) << 36) | (score % 19)
     elif scores == "cross_word":
         score = (1 << 33) - 2048 + (score * 71 % 4096)
+    elif scores.startswith("window"):
+        # The first 25 rows are pinned. Give the given number of eligible
+        # slots the same low unsigned score, crossing the sign bit for the
+        # rest. A true maximum is the reservation sentinel.
+        count = int(scores.removeprefix("window"))
+        score.fill_(-(1 << 63) + (1 << 40))
+        score[25:25 + count] = (1 << 63) - 1024
+        score[-1] = -1
     name = table.score_names_[0]
     _, present, old_slots = table.lookup(old, tids, ScoreArg(name, score, ScorePolicy.ASSIGN))
     assert present.all()
     # Equal scores preserve the scalar reducer's physical slot tie-break.
     order = old_slots[25:].argsort() + 25
-    victims = order[score[order].argsort(stable=True)[:num_misses]]
+    unsigned_order = score[order] ^ torch.iinfo(torch.int64).min
+    victims = order[unsigned_order.argsort(stable=True)[:num_misses]]
     expected = torch.ones_like(present)
     expected[victims] = False
 

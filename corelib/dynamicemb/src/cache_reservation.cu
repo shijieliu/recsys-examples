@@ -51,6 +51,87 @@ struct RankedCacheLru {
   }
 };
 
+struct LruRange {
+  ScoreType min, max;
+};
+
+struct MergeLruRange {
+  __device__ LruRange operator()(LruRange a, LruRange b) const {
+    return {min(a.min, b.min), max(a.max, b.max)};
+  }
+};
+
+__device__ bool select_short_lru(const ScoreType (&scores)[kSlotsPerThread],
+                                 const int (&slots)[kSlotsPerThread],
+                                 const RankedCacheLru &ranked, int64_t bid) {
+  using Reduce = cub::BlockReduce<LruRange, kThreads>;
+  using Scan = cub::BlockScan<int, kThreads>;
+  constexpr int candidates_per_lane = 4;
+  constexpr int slot_bits = 10;
+  static_assert(kBucketSize == (1 << slot_bits));
+  using WarpSort = cub::WarpMergeSort<uint64_t, candidates_per_lane, 32>;
+  __shared__ union {
+    typename Reduce::TempStorage reduce;
+    typename Scan::TempStorage scan;
+    typename WarpSort::TempStorage warp_sort;
+  } temp;
+  __shared__ LruRange range;
+  __shared__ uint64_t candidates[32 * candidates_per_lane];
+  LruRange local{UINT64_MAX, 0};
+#pragma unroll
+  for (int j = 0; j < kSlotsPerThread; ++j) {
+    local.min = min(local.min, scores[j]);
+    if (scores[j] != UINT64_MAX) local.max = max(local.max, scores[j]);
+  }
+  const auto extrema = Reduce(temp.reduce).Reduce(local, MergeLruRange{});
+  if (!threadIdx.x) range = extrema;
+  __syncthreads();
+  const auto low = range.min;
+  const auto span = range.min == UINT64_MAX ? 0 : range.max - low;
+  // Start with the lowest 3/64 of the observed score span. This window fits
+  // in one warp on typical training batches. Its actual count must be at
+  // least 32, proving all older victims are inside, and at most 128.
+  const auto cutoff = (span >> 5) + (span >> 6);
+  if (!span || cutoff > (UINT64_MAX >> slot_bits)) return false;
+  bool eligible[kSlotsPerThread];
+#pragma unroll
+  for (int j = 0; j < kSlotsPerThread; ++j)
+    eligible[j] = scores[j] != UINT64_MAX && scores[j] - low <= cutoff;
+  int local_count = 0;
+#pragma unroll
+  for (int j = 0; j < kSlotsPerThread; ++j) local_count += eligible[j];
+  int offset, count;
+  Scan(temp.scan).ExclusiveSum(local_count, offset, count);
+  if (count >= kShortList && count <= 32 * candidates_per_lane) {
+    // Use the physical slot as a tie-breaker. The cutoff check above leaves
+    // room for these bits even when absolute timestamps occupy all 64 bits.
+#pragma unroll
+    for (int j = 0; j < kSlotsPerThread; ++j)
+      if (eligible[j])
+        candidates[offset++] = ((scores[j] - low) << slot_bits) | slots[j];
+    __syncthreads();
+    if (threadIdx.x < 32) {
+      uint64_t items[candidates_per_lane];
+#pragma unroll
+      for (int j = 0; j < candidates_per_lane; ++j) {
+        const int idx = threadIdx.x * candidates_per_lane + j;
+        items[j] = idx < count ? candidates[idx] : UINT64_MAX;
+      }
+      WarpSort(temp.warp_sort).Sort(items, cuda::std::less<uint64_t>{});
+      if (threadIdx.x < kShortList / candidates_per_lane) {
+#pragma unroll
+        for (int j = 0; j < candidates_per_lane; ++j) {
+          const int64_t at = bid * kShortList + threadIdx.x * candidates_per_lane + j;
+          ranked.slots[at] = items[j] & (kBucketSize - 1);
+          ranked.scores[at] = low + (items[j] >> slot_bits);
+        }
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 // Find the contiguous range of score bits that varies within the bucket.
 // Global-timer scores frequently differ in fewer than 32 bits across all of
 // the eligible residents. Sorting just those bits preserves the complete LRU
@@ -144,7 +225,8 @@ __global__ void rank_cache_victims(Table table, const int32_t *pins,
     slots[j] = slot;
     scores[j] = available ? *bucket.reduction_score(slot) : UINT64_MAX;
   }
-  if (ranked.limit == kShortList && rank_short_lru(scores, slots, ranked, bid))
+  if (ranked.limit == kShortList &&
+      (select_short_lru(scores, slots, ranked, bid) || rank_short_lru(scores, slots, ranked, bid)))
     return;
   // Equal timestamps preserve the scalar reducer's physical slot tie-break.
   Sort(temp).SortBlockedToStriped(scores, slots);
