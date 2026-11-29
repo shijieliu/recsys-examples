@@ -219,6 +219,20 @@ __device__ void read_cache_prefix(CacheReadPrefix prefix, int64_t live) {
   }
 }
 
+// Begin the remaining prefix reads while other CTAs place new keys. Each
+// reader then handles its normal placement work. It holds no cache locks
+// while reading from backing.
+template <typename Table, typename Traits, typename... Args>
+__global__ void place_cache_with_reads(CacheReadPrefix prefix, int64_t first,
+                                      int64_t bound, const int64_t *count,
+                                      const int64_t *backing_count, Args... args) {
+  const int64_t live = counted_limit(count, bound);
+  if (blockIdx.x < prefix.blocks && live >= kMinOrderedVictims &&
+      live > first && !*backing_count)
+    read_cache_prefix(prefix, live - first);
+  insert_and_evict_body<Table, Traits, RankedCacheLru>(args...);
+}
+
 template <bool ReadPrefix, typename Table>
 __global__ void rank_cache_victims(Table table, const int32_t *pins,
                                    int64_t bound, const int64_t *count, int64_t buckets,
@@ -321,25 +335,37 @@ std::optional<EvictionResult> try_ranked_cache_reservation(
     auto *pins_ptr = pins.data_ptr<int32_t>();
     auto **key_slots = reinterpret_cast<Key **>(locks.data_ptr());
     auto *status_ptr = status.data_ptr<int64_t>();
+    auto rank_prefix = prefix;
+    rank_prefix.rows = prefix.rows / 2;
     auto launch_rank = [&](auto read_prefix) {
       constexpr bool read = decltype(read_prefix)::value;
       const auto blocks = buckets + (read ? prefix.blocks : 0);
       rank_cache_victims<read><<<blocks, kThreads, 0, stream>>>(
-          table, pins_ptr, n, live, buckets, ranked, backing_count.data_ptr<int64_t>(), status_ptr, prefix);
+          table, pins_ptr, n, live, buckets, ranked, backing_count.data_ptr<int64_t>(), status_ptr, rank_prefix);
     };
     if (prefix.blocks) launch_rank(std::true_type{});
     else launch_rank(std::false_type{});
     constexpr int keys_per_block = kThreads / lanes_per_probe;
     const auto grid = counted_grid((n + keys_per_block - 1) / keys_per_block, kThreads);
-    table_insert_and_evict_kernel<Table, Traits, RankedCacheLru>
-        <<<grid, kThreads, 0, stream>>>(
-            table, offsets.data_ptr<int64_t>(), sizes.data_ptr<int>(), n, keys.data_ptr<Key>(),
-            tids.data_ptr<int64_t>(), nullptr, indices.data_ptr<IndexType>(), nullptr, nullptr,
-            key_slots, evicted.data_ptr<CounterType>(), evicted_keys.data_ptr<Key>(),
-            evicted_scores.data_ptr<int64_t>(), evicted_slots.data_ptr<IndexType>(),
-            evicted_tids.data_ptr<int64_t>(), pins_ptr, ovf, overflow_sizes.data_ptr<int>(),
-            pins_ptr + buckets * capacity, overflow_offsets.data_ptr<int64_t>(), live, status_ptr,
-            RefusedOutput::PackedStatus, ranked);
+    auto place = [&](auto... args) {
+      if (prefix.blocks) {
+        const int64_t first = rank_prefix.rows;
+        CacheReadPrefix rest{prefix.sources + first, prefix.staged + first * 32,
+                             prefix.rows - first, prefix.blocks};
+        place_cache_with_reads<Table, Traits><<<grid, kThreads, 0, stream>>>(
+            rest, first, n, live, backing_count.data_ptr<int64_t>(), args...,
+            uint64_t{0}, live, status_ptr, RefusedOutput::PackedStatus, ranked);
+      } else {
+        table_insert_and_evict_kernel<Table, Traits, RankedCacheLru><<<grid, kThreads, 0, stream>>>(
+            args..., live, status_ptr, RefusedOutput::PackedStatus, ranked);
+      }
+    };
+    place(table, offsets.data_ptr<int64_t>(), sizes.data_ptr<int>(), n, keys.data_ptr<Key>(),
+          tids.data_ptr<int64_t>(), nullptr, indices.data_ptr<IndexType>(), nullptr, nullptr,
+          key_slots, evicted.data_ptr<CounterType>(), evicted_keys.data_ptr<Key>(),
+          evicted_scores.data_ptr<int64_t>(), evicted_slots.data_ptr<IndexType>(),
+          evicted_tids.data_ptr<int64_t>(), pins_ptr, ovf, overflow_sizes.data_ptr<int>(),
+          pins_ptr + buckets * capacity, overflow_offsets.data_ptr<int64_t>());
     table_unlock_kernel<Table><<<table_grid_size(n, kThreads), kThreads, 0, stream>>>(
         table, n, keys.data_ptr<Key>(), key_slots, live);
   });
