@@ -68,10 +68,20 @@ BackingValueAddresses lookup_backing_values(
     const CacheOptionalTensor &needed = {}, const CacheOptionalTensor &source_ptrs = {},
     const CacheOptionalTensor &source_slots = {});
 
+// A bounded group of 512-byte backing hits can be read while independent
+// blocks rank cache victims. The remaining hits move after placement.
+constexpr int64_t kMinOrderedVictims = 32768;
+struct CacheReadPrefix {
+  const int64_t *sources;
+  uint4 *staged;
+  int64_t rows;
+  int blocks;
+};
+
 std::optional<EvictionResult> try_ranked_cache_reservation(
     const CacheLookupMap &map, at::Tensor sizes, at::Tensor overflow_sizes,
     at::Tensor keys, at::Tensor tids, at::Tensor count, at::Tensor backing_count,
-    at::Tensor status);
+    at::Tensor status, CacheReadPrefix prefix);
 
 std::tuple<at::Tensor, at::Tensor, std::vector<CacheOptionalTensor>>
 flagged_compact(at::Tensor flags, std::vector<CacheOptionalTensor> inputs,

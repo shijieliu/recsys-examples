@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "cache_batch.cuh"
-#include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAException.h>
 #include <cub/device/device_radix_sort.cuh>
 #include "cache_row_copy.cuh"
@@ -431,17 +430,10 @@ Tensor group_exchange_rows(const Tensor &incoming, int64_t n, const Tensor &targ
 
 // Nearby reads and dirty writes travel in the same worklist. A warp holds
 // four rows in flight and each lane copies one vector per 512-byte stripe.
-constexpr int64_t kMinOrderedVictims = 32768;
-template <int RowVectors, bool Prefetch = false>
+template <int RowVectors>
 __global__ void exchange_ordered_rows(
     const int64_t *incoming, const int64_t *order, uint4 *staged, int64_t n,
-    const int64_t *dirty_sources, const int64_t *dirty_targets, int64_t victims,
-    const int64_t *live_count = nullptr, const int64_t *new_count = nullptr) {
-  if constexpr (Prefetch) {
-    // Mixed batches were already initialized and copied by preparation.
-    if (*new_count || *live_count < kMinOrderedVictims) return;
-    n = n < *live_count ? n : *live_count;
-  }
+    const int64_t *dirty_sources, const int64_t *dirty_targets, int64_t victims) {
   constexpr int rows_per_warp = 4, warps = kThreads / 32;
   constexpr int rows_per_tile = rows_per_warp * warps;
   constexpr int stripes = RowVectors / 32;
@@ -457,8 +449,8 @@ __global__ void exchange_ordered_rows(
       src[j] = nullptr;
       dst[j] = nullptr;
       if (i < limit) {
-        const uint64_t key = Prefetch ? uint64_t(i) : uint64_t(order[i]);
-        const bool push = !Prefetch && ((key >> kOrdinalBits) & 1);
+        const uint64_t key = uint64_t(order[i]);
+        const bool push = (key >> kOrdinalBits) & 1;
         const int64_t index = key & kOrdinalMask;
         src[j] = reinterpret_cast<const uint4 *>(push ? dirty_sources[index] : incoming[index]);
         dst[j] = push ? reinterpret_cast<uint4 *>(dirty_targets[index]) : staged + index * RowVectors;
@@ -478,10 +470,7 @@ __global__ void exchange_ordered_rows(
       } else {
 #pragma unroll
         for (int v = 0; v < stripes; ++v) {
-          if constexpr (Prefetch)
-            payload[j][v] = __ldcg(src[j] + v * 32 + lane);
-          else
-            payload[j][v] = src[j][v * 32 + lane];
+          payload[j][v] = src[j][v * 32 + lane];
         }
       }
     }
@@ -647,40 +636,17 @@ ExchangeResult exchange_cache_storage(
   auto host = at::empty({4}, c_tids.options().device(at::kCPU).pinned_memory(true));
   auto stream = at::cuda::getCurrentCUDAStream(values.device().index());
   const int64_t width_bytes = values.size(1) * values.element_size();
-  int64_t prefix_bound = 0;
-  at::cuda::CUDAEvent prefix_event;
-  bool prefix_pending = false;
-  auto join_prefix = [&] {
-    if (prefix_pending) {
-      prefix_event.block(stream);
-      prefix_pending = false;
-    }
-  };
-  // Cache reservation reports backing admissions without another host wait.
+  CacheReadPrefix prefix_read{};
+  if (deferred_sources && backing_on_host && !retain && width_bytes == 512 &&
+      n >= kMinOrderedVictims) {
+    prefix_read = {deferred_sources->data_ptr<int64_t>(), static_cast<uint4 *>(values.data_ptr()),
+                   std::min<int64_t>(n, (24 << 20) / width_bytes),
+                   std::max(1, at::cuda::getCurrentDeviceProperties()->multiProcessorCount / 4)};
+  }
   try {
-    if (deferred_sources && backing_on_host && !retain && width_bytes == 512 && n >= kMinOrderedVictims &&
-        std::get<1>(cache_score) == ScorePolicyType::GlobalTimer) {
-      // The backing map and staged values are stable while only cache metadata
-      // is reserved. Joining the caller stream before publishing or unwinding
-      // keeps all tensor views and their physical backing owners alive.
-      auto prefetch_stream = at::cuda::getStreamFromPool(false, values.get_device());
-      if (prefetch_stream == stream) prefetch_stream = at::cuda::getStreamFromPool(false, values.get_device());
-      // Waiting on an event snapshots its current record. Allocate it here
-      // before issuing reads, then re-record it on the reader for the join.
-      prefix_event.record(stream);
-      prefix_event.block(prefetch_stream);
-      prefix_bound = std::min<int64_t>(n, (24 << 20) / width_bytes);
-      const int grid = std::max(1, at::cuda::getCurrentDeviceProperties()->multiProcessorCount / 4);
-      exchange_ordered_rows<32, true><<<grid, kThreads, 0, prefetch_stream>>>(
-          deferred_sources->data_ptr<int64_t>(), nullptr, static_cast<uint4 *>(values.data_ptr()),
-          prefix_bound, nullptr, nullptr, 0, c_count.data_ptr<int64_t>(), new_count);
-      prefix_event.record(prefetch_stream);
-      prefix_pending = true;
-      DEMB_CUDA_KERNEL_LAUNCH_CHECK();
-    }
     auto ranked = !deterministic && std::get<1>(cache_score) == ScorePolicyType::GlobalTimer
                       ? try_ranked_cache_reservation(cache_map, cache_sizes, ovf_sizes,
-                                                     c_keys, c_tids, c_count, b_count, status)
+                                                     c_keys, c_tids, c_count, b_count, status, prefix_read)
                       : std::nullopt;
     // Ranking publishes the admission count in the same D2H transfer as cache
     // placement. Backing insert, unlock and installation then see the exact
@@ -696,7 +662,6 @@ ExchangeResult exchange_cache_storage(
     TORCH_CHECK(attempted >= 0 && attempted <= n && refused >= 0 &&
                     refused <= evicted && evicted <= attempted, "invalid cache placement report");
     if (attempted == 0) {
-      join_prefix();
       return {0, 0, 0, {}};
     }
 
@@ -711,11 +676,10 @@ ExchangeResult exchange_cache_storage(
                               evicted <= static_cast<int64_t>(kOrdinalMask);
     const bool duplex = deferred_sources && ranked && backing_bound == 0 &&
                         refused == 0 && evicted > 0 && (!short_rows || order_duplex);
-    // On mixed/refused or unranked paths, leave all backing mutations and
-    // reads in their established order. The prefix worker is a no-op for
-    // mixed batches. A successful ordered exchange can overlap victim lookup.
-    if (!duplex) join_prefix();
-    const int64_t prefix = attempted < kMinOrderedVictims ? 0 : std::min(prefix_bound, attempted);
+    // Ranking stages an initial group of backing hits. Preparation already
+    // staged every row of a mixed batch, and unranked reservations stage none.
+    const int64_t prefix = ranked && backing_bound == 0 && attempted >= kMinOrderedVictims
+                               ? std::min(prefix_read.rows, attempted) : 0;
     const int64_t remaining = attempted - prefix;
     if (deferred_sources && !duplex && remaining && (!ranked || backing_bound == 0)) {
       // A fallback with no new backing rows may have prefetched some inputs.
@@ -824,7 +788,6 @@ ExchangeResult exchange_cache_storage(
         spills.emplace_back(*fields[0], *fields[1], gone_values, gone_count, gone_rows);
       }
     }
-    join_prefix();
     // Dirty cache slots have reached backing or spill buffers. On partial
     // refusal the accepted rows still receive their values, but no new pin
     // belongs to this failed batch and no slot is published for backward.
@@ -867,7 +830,6 @@ ExchangeResult exchange_cache_storage(
     }
     return {attempted, evicted, refused, std::move(spills)};
   } catch (const std::exception &e) {
-    join_prefix();
     throw CachePlacementError(e.what());
   }
 }
