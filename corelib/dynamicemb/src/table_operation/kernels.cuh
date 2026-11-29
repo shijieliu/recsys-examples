@@ -352,7 +352,7 @@ __global__ void table_lookup_kernel(
         checked_overflow = true;
       }
       if (!leader) continue;
-    } else if (!EnableOverflow && !CachePrefetch && !BackingRows &&
+    } else if (!EnableOverflow && !CachePrefetch &&
                (bucket.capacity() == 128 || bucket.capacity() == 1024)) {
       // Only the probe changes. A scored hit still takes the slot lock below.
       iter = bucket.capacity() == 128 ? find_packed_slot<128>(bucket, key, hashcode, nullptr)
