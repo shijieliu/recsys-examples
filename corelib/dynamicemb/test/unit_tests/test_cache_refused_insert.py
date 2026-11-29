@@ -410,3 +410,39 @@ def test_exchange_deterministic_waves_protect_earlier_placements(monkeypatch):
     torch.testing.assert_close(counter, pins)
     in_flight.backward(torch.zeros_like(in_flight))
     assert counter.count_nonzero().item() == 0
+
+
+def test_cached_timestamp_probe_keeps_pins_across_prefetch_streams(monkeypatch):
+    import dynamicemb.batched_dynamicemb_function as fn
+
+    model = make_model(cache_rows=8 * CACHE_ROWS, dim=128)
+    keys = torch.arange(4101, device="cuda").repeat(2)
+    offsets = keys.new_tensor([0, keys.numel()])
+    permuted = keys.roll(17)
+    seen = []
+    native = fn.prepare_cache_lookup
+
+    def observed(*args, **kwargs):
+        seen.append((kwargs["gated"], kwargs["deferred_sources"] is not None))
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(fn, "prepare_cache_lookup", observed)
+    warm = model(keys, offsets)
+    warm.backward(torch.zeros_like(warm))
+
+    main = torch.cuda.current_stream()
+    producers = [torch.cuda.Stream(), torch.cuda.Stream()]
+    for stream, batch in zip(producers, (keys, permuted)):
+        stream.wait_stream(main)
+        with torch.cuda.stream(stream):
+            model.prefetch(batch, offsets, forward_stream=main)
+    for stream in producers:
+        main.wait_stream(stream)
+    pins = model._cache._state.key_index_map._ref_counter
+    assert int(pins.sum()) == 2 * 4101 and int(pins.max()) == 2
+    for batch, remaining in ((keys, 4101), (permuted, 0)):
+        out = model(batch, offsets)
+        assert torch.equal(out, batch.float()[:, None].expand_as(out))
+        out.backward(torch.zeros_like(out))
+        assert int(pins.sum()) == remaining
+    assert seen == [(True, True)] * 3
