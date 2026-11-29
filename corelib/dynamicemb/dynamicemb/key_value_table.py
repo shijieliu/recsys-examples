@@ -4879,6 +4879,7 @@ def _expand_eval_ranges(ranges, capacity, num_valid):
 
 
 _MIN_GROUPED_HOST_EVAL_KEYS = 262144
+_MIN_GROUPED_HYBRID_EVAL_KEYS = 524288
 
 
 def _eval_lookup_storage(
@@ -4898,14 +4899,16 @@ def _eval_lookup_storage(
     if state is not None:
         # Order large mapped-host reads by physical row. A single fetch can
         # serve every occurrence without materializing another embedding buffer.
+        mapped_state = state if backing is None else backing
+        minimum = _MIN_GROUPED_HOST_EVAL_KEYS if backing is None else _MIN_GROUPED_HYBRID_EVAL_KEYS
         group_host_rows = (
             table_ids is None
-            and backing is None
             and state.uniform_value_shape
+            and mapped_state.uniform_value_shape
             and state.emb_dim * state.emb_dtype.itemsize == 512
-            and not state.tables[0].is_device_buffer()
-            and _MIN_GROUPED_HOST_EVAL_KEYS <= keys.numel() < 2**31 - 1
-            and (host_num_valid is None or host_num_valid >= _MIN_GROUPED_HOST_EVAL_KEYS)
+            and not mapped_state.tables[0].is_device_buffer()
+            and minimum <= keys.numel() < 2**31 - 1
+            and (host_num_valid is None or host_num_valid >= minimum)
         )
         keys = keys.contiguous()
         if table_ids is not None:

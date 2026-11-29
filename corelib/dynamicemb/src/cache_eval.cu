@@ -108,7 +108,8 @@ constexpr int kMinCacheEvalBlocks = 6;
 constexpr int kMinCacheEvalBlocks = 1;
 #endif
 
-template <bool Segmented, int CacheWidth = 0, int BackingWidth = 0, bool Packed = false>
+template <bool Segmented, int CacheWidth = 0, int BackingWidth = 0, bool Packed = false,
+          bool SingleTier = false>
 __global__ __launch_bounds__(256, kMinCacheEvalBlocks) void lookup_cached_embedding_rows_kernel(
     EvalTier primary, Table overflow, const int64_t *ovf_offsets, EvalTier backing,
     const uint64_t *keys, const int64_t *tids, const int64_t *num_valid,
@@ -135,7 +136,9 @@ __global__ __launch_bounds__(256, kMinCacheEvalBlocks) void lookup_cached_embedd
   int64_t row = valid ? primary.find<CacheWidth, 3 * CacheWidth, Packed>(key, hash, tid, overflow, ovf_offsets) : -1;
   const bool hit = row >= 0;
   if (hits && !lane) hits[i] = hit;
-  if (!hit && valid) row = backing.find<BackingWidth, 0, Packed>(key, hash, tid);
+  if constexpr (!SingleTier) {
+    if (!hit && valid) row = backing.find<BackingWidth, 0, Packed>(key, hash, tid);
+  }
   if (missing && !lane) missing[i] = row < 0;
   const uint8_t *src = nullptr;
   int64_t bytes;
@@ -162,6 +165,19 @@ __global__ __launch_bounds__(256, kMinCacheEvalBlocks) void lookup_cached_embedd
   copy_cache_region(src, dst, bytes, lane, kEvalLanes);
 }
 
+// The first claimant owns its output through the primary copy and the mapped
+// read. Stream ordering makes that output (including a default) visible here.
+__global__ void copy_hybrid_duplicates(const int *duplicates, const int64_t *count,
+                                       const int64_t *end, int capacity, uint8_t *output) {
+  const int lane = threadIdx.x % kEvalLanes;
+  const int i = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / kEvalLanes;
+  if (i >= min(counted_limit(count, capacity), *end)) return;
+  const int first = duplicates[i];
+  if (first)
+    copy_cache_region(output + int64_t(first - 1) * 512, output + int64_t(i) * 512,
+                      512, lane, kEvalLanes);
+}
+
 // Most warps lie inside one table. For up to 32 tables, each lane reads
 // one table end; the ballot skips all empty segments at the start of a warp.
 // Only requests crossing the next boundary need a per-request upper bound.
@@ -175,6 +191,102 @@ __device__ __forceinline__ int eval_range_table(const int64_t *ranges, int table
     if (i < table_end) return tid;
   }
   return binary_search_upper_bound(ranges, tables + 1, i, stride);
+}
+
+// Mapped row sorting uses one validity bit followed by 23 region bits.
+// The latter group 64 KiB pages modulo 512 GiB. Aliasing changes only the
+// read order: the pair retains every original address bit. The output bound
+// is INT_MAX, so bit 31 of the output ordinal can hold the source bit that
+// the validity mark displaces. A mapped address in region zero is still a hit.
+constexpr int kMinMappedSortRows = 4096;
+constexpr int kMappedRegionBegin = 16, kMappedRegionEnd = 40;
+constexpr uint64_t kMappedValid = uint64_t{1} << (kMappedRegionEnd - 1);
+constexpr uint32_t kSavedAddressBit = uint32_t{1} << 31;
+
+// A storage probe uses one lane per key. The physical row may differ from its
+// hash slot when the table owns a separate slot-to-row map.
+__device__ __forceinline__ int64_t find_storage_row(
+    EvalTier tier, uint64_t key, int64_t hash, int64_t tid) {
+  int64_t bucket = 0, begin, capacity;
+  tier.table.home_bucket(tier.buckets, tid, hash, &bucket, &begin, &capacity);
+  if (!capacity) return -1;
+  auto main = tier.table[bucket];
+  const auto width = tier.table.bucket_capacity();
+  const auto *rows = tier.rows ? tier.rows + bucket * width : nullptr;
+  int64_t slot;
+  if (width == 128) {
+    slot = find_packed_slot<128>(main, key, hash, rows);
+  } else if (width == 1024) {
+    slot = find_packed_slot<1024>(main, key, hash, rows);
+  } else {
+    int64_t steps = 0;
+    slot = hash % width;
+    if (main.probe<1>(key, slot, steps) != Table::BucketType::ProbeResult::Existed) return -1;
+  }
+  if (slot < 0) return -1;
+  return rows ? rows[slot] : (bucket - begin) * width + slot;
+}
+// Each lane probes its own key. An HBM miss tries to claim one transient map
+// slot. The map stores original input positions, so a full table/key comparison
+// distinguishes genuine repeats from collisions without another key buffer.
+__global__ void lookup_hybrid_claims(
+    EvalTier primary, EvalTier backing, const uint64_t *keys, const int64_t *ranges,
+    const int64_t *count, int capacity, int word_bytes, uint8_t *output,
+    const uint8_t *defaults, int64_t default_stride, int tables, int64_t range_stride,
+    int *leaders, int mask, int *duplicates, int64_t *sources, int *ordinals) {
+  const int lane = threadIdx.x & 31;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int base = i - lane;
+  const int live = min(counted_limit(count, capacity), ranges[tables * range_stride]);
+  if (i >= live && i < capacity) {
+    sources[i] = 0;
+    ordinals[i] = 0;
+  }
+  if (blockIdx.x * blockDim.x >= live) return;
+  const int tid = base < live ? eval_range_table(ranges, tables, i, base, lane, range_stride) : 0;
+  const uint8_t *src = nullptr;
+  const uint8_t *remote = nullptr;
+  if (i < live) {
+    const auto key = keys[i];
+    int winner = 0;
+    if (Table::BucketType::is_valid(key)) {
+      const auto hash = Table::hash(key);
+      const auto row = find_storage_row(primary, key, hash, tid);
+      if (row >= 0) {
+        src = primary.address(tid, row, word_bytes);
+      } else {
+        const uint32_t bucket = (static_cast<uint32_t>(hash) ^
+            (static_cast<uint32_t>(tid) * 0x9e3779b9u)) & mask;
+        const int first = atomicCAS(leaders + bucket, 0, i + 1);
+        if (first && first - 1 >= ranges[tid * range_stride] &&
+            first - 1 < ranges[(tid + 1) * range_stride] && keys[first - 1] == key) {
+          winner = first;
+        }
+        if (!winner) {
+          const auto host_row = find_storage_row(backing, key, hash, tid);
+          if (host_row >= 0) remote = backing.address(tid, host_row, word_bytes);
+        }
+      }
+    }
+    duplicates[i] = winner;
+    if (!winner && !src && !remote) src = defaults + tid * default_stride;
+  }
+  // A sparse block can issue its few mapped reads alongside its HBM copies.
+  // Group denser requests (about one fifth of a 256-thread block) by address.
+  const bool stage = __syncthreads_count(remote != nullptr) >= 50;
+  if (i < live) {
+    const auto address = stage ? reinterpret_cast<uint64_t>(remote) : 0;
+    sources[i] = address ? address | kMappedValid : 0;
+    ordinals[i] = uint32_t(i) | ((address & kMappedValid) ? kSavedAddressBit : 0);
+  }
+  if (remote && !stage) src = remote;
+  for (int j = lane / kEvalLanes; j < 32; j += 32 / kEvalLanes) {
+    const auto addr = __shfl_sync(0xffffffffu, reinterpret_cast<unsigned long long>(src), j);
+    if (addr) {
+      copy_cache_region(reinterpret_cast<const uint8_t *>(addr), output + int64_t(base + j) * 512,
+                        512, lane % kEvalLanes, kEvalLanes);
+    }
+  }
 }
 
 // On a single HBM tier the hash probe is short. Use a different request per
@@ -272,16 +384,6 @@ __device__ void fan_out_row(const T *src, T *out, int64_t width,
     }
   }
 }
-
-// Training's 24 sort bits are one validity bit followed by 23 region bits.
-// The latter group 64 KiB pages modulo 512 GiB. Aliasing changes only the
-// read order: the pair retains every original address bit. The output bound
-// is INT_MAX, so bit 31 of the output ordinal can hold the source bit that
-// the validity mark displaces. A mapped address in region zero is still a hit.
-constexpr int kMinMappedSortRows = 4096;
-constexpr int kMappedRegionBegin = 16, kMappedRegionEnd = 40;
-constexpr uint64_t kMappedValid = uint64_t{1} << (kMappedRegionEnd - 1);
-constexpr uint32_t kSavedAddressBit = uint32_t{1} << 31;
 
 __device__ inline uint64_t mapped_address(uint64_t key, uint32_t position) {
   return (key & ~kMappedValid) | ((position & kSavedAddressBit) ? kMappedValid : 0);
@@ -669,9 +771,10 @@ std::tuple<at::Tensor, CacheOptionalTensor, CacheOptionalTensor> lookup_embeddin
     ovf_offsets = offsets.data_ptr<int64_t>();
   }
   const int64_t n = counted_host_limit(host_num_valid, keys.numel());
-  TORCH_CHECK(!group_host_rows || (table_ranges && defaults && !backing_map && !overflow_map &&
-              !primary.emb_dims && n < std::numeric_limits<int>::max()),
-              "grouped host lookup requires a uniform, single-tier range and constant defaults");
+  TORCH_CHECK(!group_host_rows || (table_ranges && defaults && !overflow_map && !record_hits &&
+              !primary.emb_dims && (!backing_map || !backing.emb_dims) &&
+              n < std::numeric_limits<int>::max()),
+              "grouped host lookup requires uniform range-based rows and constant defaults");
 
   const auto *count = counted_num_valid_ptr(num_valid, device);
   auto output = at::empty({keys.numel(), primary.emb_dim}, keys.options().dtype(dtype));
@@ -710,13 +813,48 @@ std::tuple<at::Tensor, CacheOptionalTensor, CacheOptionalTensor> lookup_embeddin
             output.element_size(), out, misses, hits ? hits->data_ptr<bool>() : nullptr,
             default_ptr, default_stride, tables, table_rows.stride(0));
       };
-      if (table_ranges && ovf_offsets && primary.table.bucket_capacity_ == 1024 &&
+      // Both fixed-width probes issue 16-byte loads from raw digest storage.
+      // An eight-byte-offset view uses the four-byte cooperative probe.
+      const auto addresses = reinterpret_cast<uintptr_t>(primary.table.storage_) |
+                             reinterpret_cast<uintptr_t>(backing.table.storage_);
+      const bool packed_digests = (addresses & 15) == 0;
+      const bool full_vectors = primary.table.bucket_capacity_ % Table::BucketType::BufferDim == 0 &&
+                                backing.table.bucket_capacity_ % Table::BucketType::BufferDim == 0;
+      if (group_host_rows && primary.emb_dim * output.element_size() == 512 && packed_digests && full_vectors) {
+        // Size the leader map for a low collision rate, capping it at 64 MiB.
+        // A collision falls back to looking up the requested backing row.
+        int slots = 1;
+        while (slots < 4 * n && slots < (1 << 24)) slots <<= 1;
+        auto leaders = at::zeros({slots}, keys.options().dtype(at::kInt));
+        auto duplicates = at::empty({n}, leaders.options());
+        auto sources = at::empty({n}, keys.options().dtype(at::kLong));
+        auto ordinals = at::empty({n}, leaders.options());
+        auto sorted = at::empty_like(sources);
+        auto destinations = at::empty_like(ordinals);
+        lookup_hybrid_claims<<<(n + threads - 1) / threads, threads, 0, stream>>>(
+            primary, backing, input, table_ids, count, n, output.element_size(), out, default_ptr,
+            default_stride, tables, table_rows.stride(0), leaders.data_ptr<int>(), slots - 1,
+            duplicates.data_ptr<int>(), sources.data_ptr<int64_t>(), ordinals.data_ptr<int>());
+        DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+        size_t size = 0;
+        auto sort = [&](void *temp) { return cub::DeviceRadixSort::SortPairsDescending(
+            temp, size, reinterpret_cast<uint64_t *>(sources.data_ptr<int64_t>()),
+            reinterpret_cast<uint64_t *>(sorted.data_ptr<int64_t>()), ordinals.data_ptr<int>(),
+            destinations.data_ptr<int>(), int(n), kMappedRegionBegin, kMappedRegionEnd, stream); };
+        C10_CUDA_CHECK(sort(nullptr));
+        auto tmp = at::empty({int64_t(size)}, keys.options().dtype(at::kByte));
+        C10_CUDA_CHECK(sort(tmp.data_ptr()));
+        const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+        read_mapped_rows<true, true><<<sms, 128, 0, stream>>>(sorted.data_ptr<int64_t>(),
+            destinations.data_ptr<int>(), static_cast<const int64_t *>(nullptr), out, 512, int(n));
+        DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+        copy_hybrid_duplicates<<<blocks, threads, 0, stream>>>(duplicates.data_ptr<int>(), count,
+            table_ids + tables * table_rows.stride(0), n, out);
+      } else if (table_ranges && ovf_offsets && primary.table.bucket_capacity_ == 1024 &&
           backing.table.bucket_capacity_ == 128 && overflow.bucket_capacity_ == 3072) {
         // A contiguous byte view can be eight-byte aligned. It still has the
         // same bucket widths, but requires the four-byte digest loads.
-        const auto addresses = reinterpret_cast<uintptr_t>(primary.table.storage_) |
-                               reinterpret_cast<uintptr_t>(backing.table.storage_);
-        if ((addresses & 15) == 0)
+        if (packed_digests)
           launch(std::true_type{}, std::true_type{}, std::true_type{});
         else
           launch(std::true_type{}, std::true_type{}, std::false_type{});
@@ -729,13 +867,22 @@ std::tuple<at::Tensor, CacheOptionalTensor, CacheOptionalTensor> lookup_embeddin
       TORCH_CHECK(!overflow_map, "direct HBM lookup expects a single map");
       TORCH_CHECK(primary.table.bucket_capacity_ % Table::BucketType::BufferDim == 0,
                   "direct HBM lookup requires a bucket with complete 16-byte digest vectors");
+      const bool packed = (reinterpret_cast<uintptr_t>(primary.table.storage_) & 15) == 0;
       const auto launch = [&](auto segmented) {
         constexpr bool from_ranges = decltype(segmented)::value;
-        lookup_hbm_embedding_rows_kernel<from_ranges><<<(n + threads - 1) / threads, threads, 0, stream>>>(
-            primary, input, table_ids, count, n, output.element_size(), out, misses,
-            default_ptr, default_stride, tables, table_rows.stride(0));
+        if (packed) {
+          lookup_hbm_embedding_rows_kernel<from_ranges><<<(n + threads - 1) / threads, threads, 0, stream>>>(
+              primary, input, table_ids, count, n, output.element_size(), out, misses,
+              default_ptr, default_stride, tables, table_rows.stride(0));
+        } else {
+          // Both scalar storage probes read 16 digest bytes at a time. The
+          // cooperative probe reads aligned four-byte words from offset views.
+          lookup_cached_embedding_rows_kernel<from_ranges, 0, 0, false, true><<<blocks, threads, 0, stream>>>(
+              primary, {}, nullptr, {}, input, table_ids, count, n, output.element_size(), out,
+              misses, nullptr, default_ptr, default_stride, tables, table_rows.stride(0));
+        }
       };
-      if (group_host_rows) {
+      if (group_host_rows && packed) {
         auto addresses = at::empty({n}, keys.options().dtype(at::kLong));
         auto ordinals = at::empty({n}, keys.options().dtype(at::kInt));
         lookup_hbm_embedding_rows_kernel<true, true><<<(n + threads - 1) / threads, threads, 0, stream>>>(

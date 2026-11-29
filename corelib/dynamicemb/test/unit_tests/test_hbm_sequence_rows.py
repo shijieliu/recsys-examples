@@ -515,3 +515,110 @@ def test_grouped_mapped_eval_public_sequence_respects_device_tail(monkeypatch):
                              num_valid=torch.tensor([8], device=dev), table_ranges=ranges)
     torch.testing.assert_close(limited[:7], expected[:7], atol=0, rtol=0)
     assert calls == [True, True]
+
+
+@pytest.mark.parametrize("reverse,unsigned,live", [(False, False, 4094), (True, True, 4097), (True, False, 0)])
+def test_hybrid_mapped_leaders_check_table_key_and_live_rows(reverse, unsigned, live):
+    from dynamicemb.key_ownership import murmur3_fmix64
+
+    device = torch.device("cuda")
+    bound = 4095
+    slots = 1 << (4 * bound - 1).bit_length()
+    by_hash = {}
+    for key in range(1, 4096):
+        bucket = int(murmur3_fmix64(key)) & (slots - 1)
+        if bucket in by_hash:
+            colliding = [by_hash[bucket], key]
+            break
+        by_hash[bucket] = key
+    else:
+        pytest.fail("expected a pair of keys colliding in the transient leader map")
+
+    primary = get_scored_table([1024] * 3, bucket_capacity=1024, use_rows=True)
+    backing = get_scored_table([1024] * 3, bucket_capacity=128, use_rows=True)
+    score = ScoreArg("timestamp", None, ScorePolicy.CONST)
+    resident = 9001
+    tables = torch.tensor([0, 2], device=device)
+    primary.insert(torch.full_like(tables, resident), tables, score)
+    # Enough unrelated mapped rows per block to exercise the ordered copy.
+    host_keys = torch.tensor(colliding + list(range(5000, 5400)), device=device)
+    backing.insert(host_keys.repeat(2), tables.repeat_interleave(host_keys.numel()), score)
+
+    def mapping(table, bucket_width, mapped):
+        pitch = 385 if mapped else 128
+        rows = [
+            torch.arange(1024 * pitch + 1, dtype=torch.float32, device="cpu" if mapped else device)
+            + table_id * 1000000
+            for table_id in range(3)
+        ]
+        rows = [(row.pin_memory() if mapped else row)[1:] for row in rows]
+        ptrs = torch.tensor([row.data_ptr() for row in rows], device=device)
+        return ((table.table_storage_, table.table_bucket_offsets_, bucket_width, table.rows_,
+                 table.num_scores_, table.table_global_capacities_),
+                (ptrs, None, None, 128, pitch, torch.float32)), rows
+
+    primary_map, primary_rows = mapping(primary, 1024, False)
+    backing_map, backing_rows = mapping(backing, 128, True)
+    base = torch.cat((host_keys, host_keys[:2].repeat(64),
+                      torch.tensor([resident, -1, -3, 10001], device=device)))
+    keys = base.repeat(9)[:4097].contiguous()
+    if reverse:
+        keys = keys.flip(0)
+    if unsigned:
+        keys = keys.view(torch.uint64)
+    ranges = torch.tensor([0, -1, 2045, -1, 2045, -1, 4096], device=device)[::2]
+    table_ids = torch.cat((torch.zeros(2045, device=device, dtype=torch.long),
+                           torch.full((2051,), 2, device=device),
+                           torch.full((1,), 2**40, device=device)))
+    defaults = torch.arange(3 * 128, device=device, dtype=torch.float32).view(3, 128) - 3000
+    count = torch.tensor([live], device=device)
+    grouped, missing, hits = lookup_embedding_rows(
+        keys, None, primary_map, None, backing_map, count, bound, False, defaults, ranges, True
+    )
+    direct, _, _ = lookup_embedding_rows(
+        keys, table_ids, primary_map, None, backing_map, count, bound, False, defaults
+    )
+    assert missing is hits is None
+    limit = min(live, bound)
+    assert torch.equal(grouped[:limit].view(torch.int32), direct[:limit].view(torch.int32))
+
+
+@pytest.mark.parametrize("offset_primary,offset_backing", [(True, False), (False, True), (True, True), (True, None)])
+def test_readonly_eval_handles_eight_byte_offset_bucket_storage(offset_primary, offset_backing):
+    device = torch.device("cuda")
+    score = ScoreArg("timestamp", None, ScorePolicy.CONST)
+
+    def tier(key, width, offset, mapped):
+        table = get_scored_table([width], bucket_capacity=width, use_rows=True)
+        table.insert(torch.tensor([key], device=device), torch.tensor([0], device=device), score)
+        bucket = table.table_storage_
+        if offset:
+            # Raw read-only maps can start eight bytes into a larger allocation.
+            # Both uint64 keys and uint32 digest words still have natural alignment.
+            copy = torch.empty(bucket.numel() + 8, dtype=bucket.dtype, device=device)
+            bucket = copy[8:]
+            bucket.copy_(table.table_storage_)
+            assert bucket.data_ptr() % 16 == 8
+        payload = torch.arange(width * 128, dtype=torch.float32).view(width, 128) + key * 10000
+        payload = payload.pin_memory() if mapped else payload.cuda()
+        ptrs = torch.tensor([payload.data_ptr()], device=device)
+        mapping = ((bucket, table.table_bucket_offsets_, width, table.rows_, table.num_scores_,
+                    table.table_global_capacities_), (ptrs, None, None, 128, 128, payload.dtype))
+        return mapping, payload
+
+    hybrid = offset_backing is not None
+    primary, hbm = tier(7, 1024 if hybrid else 128, offset_primary, False)
+    backing, host = tier(19, 128, offset_backing, True) if hybrid else (None, None)
+    keys = torch.tensor([7, 19, 7, 29, -1, 19, 7, 29, 2**60], device=device)
+    ranges = torch.tensor([0, 8], device=device)
+    defaults = torch.full((1, 128), -3.0, device=device)
+    count = torch.tensor([7], device=device)
+    rows, missing, hits = lookup_embedding_rows(
+        keys, None, primary, None, backing, count, 8, False, defaults, ranges, hybrid
+    )
+    assert missing is hits is None
+    expected = defaults.repeat(7, 1)
+    expected[[0, 2, 6]] = hbm[0]
+    if hybrid:
+        expected[[1, 5]] = host[0].to(device)
+    torch.testing.assert_close(rows[:7], expected, rtol=0, atol=0)
