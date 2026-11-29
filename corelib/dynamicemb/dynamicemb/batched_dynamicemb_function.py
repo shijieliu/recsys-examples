@@ -27,6 +27,7 @@ from dynamicemb.key_value_table import (
     DynamicEmbCache,
     DynamicEmbStorage,
     DynamicEmbTableState,
+    HybridStorage,
     Storage,
     _append_evicted,
     _cache_value_layout,
@@ -1540,6 +1541,14 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                     # table scores (LFU / timestamp / etc.). For HybridStorage,
                     # the HBM tier uses this on backward; existing scores stay.
                     with torch.cuda.nvtx.range("op:storage_insert"):
+                        # Native training writes one finalized GPU value per
+                        # distinct key. Other storage implementations keep their
+                        # own insert interface and placement policy.
+                        write_options = (
+                            {"ordered_writeback": True}
+                            if type(storage) in (DynamicEmbStorage, HybridStorage)
+                            else {}
+                        )
                         storage.insert(
                             keys,
                             tids,
@@ -1547,6 +1556,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                             preserve_existing=True,
                             num_valid=count,
                             input_rows=input_rows,
+                            **write_options,
                         )
 
             return (None,) * 12

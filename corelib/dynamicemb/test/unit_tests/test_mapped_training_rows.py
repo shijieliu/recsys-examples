@@ -125,6 +125,14 @@ def test_host_training_matches_original_values_and_optimizer_state(
         return orig(bases, rows, tids, out, num_valid, host_valid)
 
     monkeypatch.setattr(kv, "gather_mapped_training_rows", compare)
+    store = kv.store_to_flat
+
+    def compare_store(state, *args, **kwargs):
+        if state is a:
+            kwargs["ordered_writeback"] = False
+        return store(state, *args, **kwargs)
+
+    monkeypatch.setattr(kv, "store_to_flat", compare_store)
     offs = torch.tensor([0, n, 2 * n], device=device)
     # Both modules see identical empty, partially populated and fully populated tables.
     used = set()
@@ -233,3 +241,45 @@ def test_hybrid_scatter_with_mixed_table_alignment(width):
     assert torch.equal(out, expected)
     assert torch.equal(out_found[dest], hit)
     assert torch.equal(out_scores[dest[hit]], i[hit])
+
+
+@pytest.mark.parametrize("width,offset", [(128, 0), (128, 1), (384, 1), (13, 1)])
+@pytest.mark.parametrize(
+    "cap,live,bound",
+    [(39, 0, None), (37, None, 29), (4101, 3911, None), (4109, 4080, 3900)],
+)
+def test_finalized_mapped_store(width, offset, cap, live, bound):
+    # Each physical row is written at most once. Several keys may deliberately
+    # select the same finalized source row. Invalid rows and the tail stay untouched.
+    n = min(cap, live if live is not None else cap, bound if bound is not None else cap)
+    table = torch.full((cap * width + offset,), -1, dtype=torch.int32, pin_memory=True)[
+        offset:
+    ].view(cap, width)
+    values = torch.arange(cap * width + offset, dtype=torch.int32, device="cuda")[
+        offset:
+    ].view(cap, width)
+    i = torch.arange(cap)
+    rows = cap - 1 - i
+    rows[::5] = -1
+    tids = torch.zeros_like(i)
+    tids[n:] = 99991
+    inputs = (i // 2 + 3) % cap
+    inputs[1::7] = -1
+    inputs[2::31] = cap
+    good = (i < n) & (rows >= 0) & (inputs >= 0) & (inputs < cap)
+    expected = table.clone()
+    expected[rows[good]] = values.cpu()[inputs[good]]
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        kv.store_mapped_training_rows(
+            torch.tensor([table.data_ptr()], device="cuda"),
+            rows.cuda(),
+            tids.cuda(),
+            values,
+            None if live is None else torch.tensor([live], device="cuda"),
+            bound,
+            inputs.cuda(),
+        )
+    side.synchronize()
+    assert torch.equal(table, expected)

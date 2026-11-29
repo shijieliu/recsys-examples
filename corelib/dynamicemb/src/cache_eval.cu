@@ -283,6 +283,10 @@ constexpr int kMappedRegionBegin = 16, kMappedRegionEnd = 40;
 constexpr uint64_t kMappedValid = uint64_t{1} << (kMappedRegionEnd - 1);
 constexpr uint32_t kSavedAddressBit = uint32_t{1} << 31;
 
+__device__ inline uint64_t mapped_address(uint64_t key, uint32_t position) {
+  return (key & ~kMappedValid) | ((position & kSavedAddressBit) ? kMappedValid : 0);
+}
+
 // One warp copies one mapped source row to its original GPU destination.
 // Evaluation supplies a compact int32 count; training may bound it on device.
 template <bool Fixed512, bool Training = false, typename Count>
@@ -316,7 +320,7 @@ __global__ void read_mapped_rows(const int64_t *sources, const int *destinations
       const uint32_t packed_position = static_cast<uint32_t>(destinations[i]);
       const uint32_t position = Training ? packed_position & ~kSavedAddressBit : packed_position;
       const uint64_t address = Training
-          ? (key & ~kMappedValid) | ((packed_position & kSavedAddressBit) ? kMappedValid : 0) : key;
+          ? mapped_address(key, packed_position) : key;
       const auto *src = reinterpret_cast<const uint8_t *>(address);
       if constexpr (Fixed512) {
         auto *dst = reinterpret_cast<uint4 *>(out) + int64_t(position) * 32;
@@ -453,14 +457,38 @@ __global__ void describe_mapped_training_rows(
   positions[i] = uint32_t(destination) | ((raw & kMappedValid) ? kSavedAddressBit : 0);
 }
 
-void gather_mapped_training_rows(const at::Tensor &bases, const at::Tensor &rows,
-                                 const at::Tensor &tids, const at::Tensor &output,
-                                 const CacheOptionalTensor &num_valid,
-                                 std::optional<int64_t> host_num_valid,
-                                 const std::optional<TrainingScatter> &scatter) {
-  const auto dev = output.device();
-  TORCH_CHECK(output.is_cuda() && output.dim() == 2 && output.size(1) > 0 &&
-              output.is_contiguous() && output.size(0) <= INT_MAX, "invalid mapped row output");
+// The finalized buffer is disjoint from the host table, and training emits
+// one update per distinct key. Physical addresses are resolved after insert
+// or lookup, so rehashing cannot leave a stale write destination.
+__global__ void write_mapped_rows(const int64_t *addresses, const int *positions,
+                                  const int64_t *live, const uint8_t *values,
+                                  int64_t bytes, int bound) {
+  const int64_t n = counted_limit(live, bound);
+  constexpr int lanes = 16, rows_per_block = 128 / lanes;
+  const int lane = threadIdx.x % lanes;
+  for (int64_t i = int64_t(blockIdx.x) * rows_per_block + threadIdx.x / lanes; i < n;
+       i += int64_t(gridDim.x) * rows_per_block) {
+    const uint64_t key = addresses[i];
+    if (!key) {
+      if (bound >= kMinMappedSortRows) return;  // Sorted invalid entries are last.
+      continue;
+    }
+    const uint32_t packed = static_cast<uint32_t>(positions[i]);
+    auto *dst = reinterpret_cast<uint8_t *>(mapped_address(key, packed));
+    const auto *src = values + int64_t(packed & ~kSavedAddressBit) * bytes;
+    copy_cache_region(src, dst, bytes, lane, lanes);
+  }
+}
+
+template <bool Store>
+void transfer_mapped_training_rows(
+    const at::Tensor &bases, const at::Tensor &rows, const at::Tensor &tids,
+    const at::Tensor &values, const CacheOptionalTensor &num_valid,
+    std::optional<int64_t> host_num_valid, const std::optional<TrainingScatter> &scatter,
+    const CacheOptionalTensor &input_rows) {
+  const auto dev = values.device();
+  TORCH_CHECK(values.is_cuda() && values.dim() == 2 && values.size(1) > 0 &&
+              values.is_contiguous() && values.size(0) <= INT_MAX, "invalid mapped training value buffer");
   const c10::cuda::CUDAGuard guard(dev);
   auto check = [&](const at::Tensor &t, at::ScalarType dtype, int64_t size, const char *name) {
     check_vector(t, dev, dtype, name);
@@ -476,25 +504,28 @@ void gather_mapped_training_rows(const at::Tensor &bases, const at::Tensor &rows
     check(out_rows, at::kLong, capacity, "output rows");
     check(found, at::kBool, capacity, "source hits");
     check(scores, at::kLong, capacity, "source scores");
-    check(out_found, at::kBool, output.size(0), "output hits");
-    check(out_scores, at::kLong, output.size(0), "output scores");
+    check(out_found, at::kBool, values.size(0), "output hits");
+    check(out_scores, at::kLong, values.size(0), "output scores");
     dst = {out_rows.data_ptr<int64_t>(), scores.data_ptr<int64_t>(), found.data_ptr<bool>(),
            out_found.data_ptr<bool>(), out_scores.data_ptr<int64_t>()};
+  } else if (input_rows) {
+    check(*input_rows, at::kLong, capacity, "input rows");
+    dst.out_rows = input_rows->data_ptr<int64_t>();
   } else {
-    TORCH_CHECK(output.size(0) == capacity, "identity gather expects one output per input");
+    TORCH_CHECK(values.size(0) == capacity, "identity transfer expects one value per row");
   }
   const int64_t bound = counted_host_limit(host_num_valid, capacity);
   const auto *live = counted_num_valid_ptr(num_valid, dev);
   TORCH_CHECK(bound <= INT_MAX, "too many mapped rows to sort");
   if (bound == 0) return;
   const int n = static_cast<int>(bound);
-  const int64_t width = output.size(1) * output.element_size();
+  const int64_t width = values.size(1) * values.element_size();
   auto sources = at::empty({n}, rows.options());
   auto positions = at::empty({n}, rows.options().dtype(at::kInt));
   auto stream = at::cuda::getCurrentCUDAStream();
   describe_mapped_training_rows<<<(bound + 255) / 256, 256, 0, stream>>>(
       bases.data_ptr<int64_t>(), bases.numel(), rows.data_ptr<int64_t>(), tids.data_ptr<int64_t>(),
-      dst, output.size(0), live, n, width, sources.data_ptr<int64_t>(), positions.data_ptr<int>());
+      dst, values.size(0), live, n, width, sources.data_ptr<int64_t>(), positions.data_ptr<int>());
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   // Descending order keeps zero addresses for nonhits and the capacity tail
   // after real sources. The transfer kernel honors the original device count.
@@ -516,7 +547,20 @@ void gather_mapped_training_rows(const at::Tensor &bases, const at::Tensor &rows
     sources = std::move(sorted);
     positions = std::move(sorted_positions);
   }
-  const bool aligned_out = (reinterpret_cast<uintptr_t>(output.data_ptr()) & 15) == 0;
+  if constexpr (Store) {
+    // Limit outstanding host pages so that stores from adjacent CTAs can
+    // actually reuse a region before the next group reaches the PCIe link.
+    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    // A scattered GPU source benefits from a smaller region window.
+    const int window = std::max(1, sms / (input_rows ? 8 : 4));
+    const int blocks = std::min<int64_t>(window, (bound + 7) / 8);
+    write_mapped_rows<<<blocks, 128, 0, stream>>>(
+        sources.data_ptr<int64_t>(), positions.data_ptr<int>(), live,
+        static_cast<const uint8_t *>(values.data_ptr()), width, n);
+    DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+  const bool aligned_out = (reinterpret_cast<uintptr_t>(values.data_ptr()) & 15) == 0;
   const bool wide_scatter = scatter && aligned_out && n >= kMinMappedSortRows &&
                             (width == 512 || width == 1536);
   const int blocks = std::min<int64_t>(at::cuda::getCurrentDeviceProperties()->multiProcessorCount,
@@ -524,12 +568,30 @@ void gather_mapped_training_rows(const at::Tensor &bases, const at::Tensor &rows
   auto launch = [&](auto fixed) {
     read_mapped_rows<decltype(fixed)::value, true><<<blocks, 128, 0, stream>>>(
         sources.data_ptr<int64_t>(), positions.data_ptr<int>(), live,
-        static_cast<uint8_t *>(output.data_ptr()), width, n,
+        static_cast<uint8_t *>(values.data_ptr()), width, n,
         wide_scatter ? bases.data_ptr<int64_t>() : nullptr, bases.numel());
   };
   if (width == 512 && aligned_out) launch(std::true_type{});
   else launch(std::false_type{});
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void gather_mapped_training_rows(const at::Tensor &bases, const at::Tensor &rows,
+                                 const at::Tensor &tids, const at::Tensor &output,
+                                 const CacheOptionalTensor &num_valid,
+                                 std::optional<int64_t> host_num_valid,
+                                 const std::optional<TrainingScatter> &scatter) {
+  transfer_mapped_training_rows<false>(bases, rows, tids, output, num_valid, host_num_valid,
+                                       scatter, std::nullopt);
+}
+
+void store_mapped_training_rows(const at::Tensor &bases, const at::Tensor &rows,
+                                const at::Tensor &tids, const at::Tensor &values,
+                                const CacheOptionalTensor &num_valid,
+                                std::optional<int64_t> host_num_valid,
+                                const CacheOptionalTensor &input_rows) {
+  transfer_mapped_training_rows<true>(bases, rows, tids, values, num_valid, host_num_valid,
+                                      std::nullopt, input_rows);
 }
 
 Table eval_table(const at::Tensor &storage, int64_t capacity, int64_t words,
@@ -697,6 +759,10 @@ void bind_cache_eval(py::module &m) {
         py::arg("table_ptrs"), py::arg("rows"), py::arg("table_ids"), py::arg("output"),
         py::arg("num_valid") = py::none(), py::arg("host_num_valid") = py::none(),
         py::arg("scatter") = py::none());
+  m.def("store_mapped_training_rows", &dyn_emb::store_mapped_training_rows,
+        py::arg("table_ptrs"), py::arg("rows"), py::arg("table_ids"), py::arg("values"),
+        py::arg("num_valid") = py::none(), py::arg("host_num_valid") = py::none(),
+        py::arg("input_rows") = py::none());
   m.def("lookup_embedding_rows", &dyn_emb::lookup_embedding_rows, py::arg("keys"),
         py::arg("table_ids"), py::arg("primary_map"), py::arg("overflow"),
         py::arg("backing_map"), py::arg("num_valid") = py::none(),

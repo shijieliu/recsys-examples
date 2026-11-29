@@ -97,6 +97,7 @@ from dynamicemb_extensions import (
     expand_table_ids_cuda,
     lookup_embedding_rows,
     gather_mapped_training_rows,
+    store_mapped_training_rows,
 )
 from dynamicemb_extensions import load_from_flat_table_contiguous as _load_contiguous
 from dynamicemb_extensions import load_from_flat_table_emb as _load_emb
@@ -1498,6 +1499,10 @@ def load_from_flat_by(
     )
 
 
+# Region ordering amortizes its descriptor and radix passes on large batches.
+_MIN_ORDERED_HOST_WRITES = 131072
+
+
 def store_to_flat(
     state: DynamicEmbTableState,
     indices: torch.Tensor,
@@ -1507,18 +1512,45 @@ def store_to_flat(
     num_valid: Optional[torch.Tensor] = None,
     input_rows: Optional[torch.Tensor] = None,
     host_num_valid: Optional[int] = None,
+    ordered_writeback: bool = False,
 ) -> None:
     """Write the live values into nonnegative table rows.
 
     With ``input_rows``, table row ``indices[i]`` takes ``values[input_rows[i]]``.
+    Training may order independent host writes when each resolved row has one
+    finalized value and all source values live in a separate GPU buffer.
     """
     if values.dim() == 1:
         values = values.unsqueeze(1)
+    values = encode_table_values(values, state.emb_dtype)
+    if (
+        ordered_writeback
+        and _MIN_ORDERED_HOST_WRITES <= indices.numel() < 2**31
+        and (host_num_valid is None or host_num_valid >= _MIN_ORDERED_HOST_WRITES)
+        and indices.dtype == table_ids.dtype == torch.int64
+        and indices.is_contiguous()
+        and table_ids.is_contiguous()
+        and values.is_contiguous()
+        and values.shape[0] <= 2**31 - 1
+        and state.uniform_value_shape
+        and values.size(1) == state.value_dim
+        # Wide identity stores already saturate the host link. An explicit
+        # source map (e.g. the hybrid tier) makes wide writes sparse at both ends.
+        and (
+            values.size(1) * values.element_size() == 512
+            or (input_rows is not None and values.size(1) * values.element_size() == 1536)
+        )
+        and all(not t.is_device_buffer() for t in state.tables)
+    ):
+        store_mapped_training_rows(
+            state.table_ptrs_dev, indices, table_ids, values, num_valid, host_num_valid, input_rows
+        )
+        return
     _store_value(
         state.table_ptrs_dev,
         indices,
         table_ids,
-        encode_table_values(values, state.emb_dtype),
+        values,
         state.table_value_dims,
         state.table_emb_dims,
         state.emb_dim,
@@ -1963,6 +1995,7 @@ def _insert_key_values(
     *,
     input_rows: Optional[torch.Tensor] = None,
     host_num_valid: Optional[int] = None,
+    ordered_writeback: bool = False,
 ) -> None:
     """Insert the live keys with their
     ``values``; nothing is read back, except the count of the keys evicted when the
@@ -2000,6 +2033,7 @@ def _insert_key_values(
         values,
         num_valid=num_valid,
         input_rows=input_rows,
+        ordered_writeback=ordered_writeback,
         host_num_valid=host_num_valid,
     )
 
@@ -3371,6 +3405,7 @@ class DynamicEmbStorage(Storage):
         num_valid: Optional[torch.Tensor] = None,
         input_rows: Optional[torch.Tensor] = None,
         host_num_valid: Optional[int] = None,
+        ordered_writeback: bool = False,
     ) -> None:
         """Insert the live keys with their values (see
         :func:`_insert_key_values`)."""
@@ -3383,6 +3418,7 @@ class DynamicEmbStorage(Storage):
             preserve_existing,
             num_valid,
             input_rows=input_rows,
+            ordered_writeback=ordered_writeback,
             host_num_valid=host_num_valid,
         )
 
@@ -4098,6 +4134,7 @@ class HybridStorage(Storage):
         num_valid: Optional[torch.Tensor] = None,
         input_rows: Optional[torch.Tensor] = None,
         host_num_valid: Optional[int] = None,
+        ordered_writeback: bool = False,
     ) -> None:
         """Insert or update the live rows; the host tier takes the
         evicted keys with :func:`_insert_key_values`.
@@ -4159,6 +4196,7 @@ class HybridStorage(Storage):
                 unique_values,
                 num_valid=num_missing,
                 input_rows=missing_pos if input_rows is None else missing_input_rows,
+                ordered_writeback=ordered_writeback,
                 host_num_valid=host_num_valid,
             )
             return
