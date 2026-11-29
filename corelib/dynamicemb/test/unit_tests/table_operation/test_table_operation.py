@@ -1435,6 +1435,38 @@ def test_lookup_in_cache_matches_lookup_and_pin(host_n, device_n, policy, n):
         torch.testing.assert_close(tensor, expected)
 
 
+def test_cache_training_subgroups_match_scored_lookup_across_table_boundaries():
+    table = get_scored_table([4096, 1024, 4096], bucket_capacity=1024, enable_overflow=True,
+                             score_specs=[ScoreSpec(name="score", policy=ScorePolicy.ACCUMULATE)])
+    n = 8189
+    keys = torch.arange(n + 5, device="cuda", dtype=torch.long)
+    ids = (keys >= 4093).long() * 2
+    scores = (keys % 13) + 1
+    # Neighboring keys take different probe paths, including across the
+    # unaligned boundary between the first and last nonempty segments.
+    held = keys % 5 < 3
+    table.insert(keys[held], ids[held], _arg(scores[held]))
+    state = (table.table_storage_, table.overflow_table_storage_, table._ref_counter)
+    initial = [tensor.clone() for tensor in state]
+    score = _arg(scores[:n], ScorePolicy.ACCUMULATE)
+    _, hits, expected = table.lookup_with_overflow(keys[:n], ids[:n], score)
+    table.increment_counter(expected, ids[:n])
+    updated = [tensor.clone() for tensor in state]
+    for tensor, saved in zip(state, initial):
+        tensor.copy_(saved)
+    missed, slots, tids = lookup_in_cache(
+        keys, keys.new_tensor([0, 4093, 4093, len(keys)]),
+        table.table_storage_, table.table_bucket_offsets_, 1024,
+        table._ref_counter, table.overflow_table_storage_, table.overflow_bucket_capacity_,
+        table.overflow_output_offsets_, scores, ScorePolicy.ACCUMULATE,
+        num_scores=table.num_scores_, num_valid=keys.new_tensor([n]), host_num_valid=n + 2,
+    )
+    assert torch.equal(slots[:n], expected) and torch.equal(missed[:n], ~hits)
+    assert torch.equal(tids[:n], ids[:n])
+    for tensor, reference in zip(state, updated):
+        assert torch.equal(tensor, reference)
+
+
 @pytest.mark.parametrize("early_empty,overflow", [(False, False), (False, True), (True, False), (True, True)])
 @pytest.mark.parametrize("empty_tag,second_wave", [(False, False), (False, True), (True, True)])
 @pytest.mark.parametrize("policy", [ScorePolicy.CONST, ScorePolicy.ASSIGN, ScorePolicy.ACCUMULATE])
