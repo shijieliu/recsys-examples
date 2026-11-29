@@ -101,14 +101,14 @@ __device__ void stage_full_rows(const StagingRows &rows, uint4 *values) {
       for (int j = 0; j < iterations; ++j)
         values[begin * RowVectors + t + j * 128] = data[j];
     } else if constexpr (RowVectors == 16) {
-      CacheTransfer256 transfers[4];
+      CacheTransfer transfers[4];
 #pragma unroll
       for (int j = 0; j < iterations; ++j) {
         const int row = j * 8 + t / 16;
         transfers[j].src = sources[row];
         transfers[j].dst = sources[row] ? values + (begin + row) * 16 : nullptr;
       }
-      copy_cache_transfers_256(transfers, t % 16);
+      copy_cache_transfers(transfers, t % 16);
     } else {
 #pragma unroll
       for (int j = 0; j < iterations; ++j) {

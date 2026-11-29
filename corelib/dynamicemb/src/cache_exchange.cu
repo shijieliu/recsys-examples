@@ -292,14 +292,14 @@ __global__ void copy_victims_dense_256(const int64_t *sources, const int64_t *ta
   const int lane = threadIdx.x & 15;
   constexpr int groups = kThreads / 16;
   const int64_t first = int64_t(blockIdx.x) * groups * 4 + threadIdx.x / 16;
-  CacheTransfer256 transfers[4];
+  CacheTransfer transfers[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     const int64_t i = first + j * groups;
     transfers[j].src = i < n ? reinterpret_cast<const uint4 *>(sources[i]) : nullptr;
     transfers[j].dst = i < n ? reinterpret_cast<uint4 *>(targets[i]) : nullptr;
   }
-  copy_cache_transfers_256(transfers, lane);
+  copy_cache_transfers(transfers, lane);
 }
 
 // Adjacent CTAs pull a tile of incoming rows and push a tile of dirty rows.
@@ -678,7 +678,7 @@ ExchangeResult exchange_cache_storage(
                         refused == 0 && evicted > 0 && (!short_rows || order_duplex);
     // Ranking stages an initial group of backing hits. Preparation already
     // staged every row of a mixed batch, and unranked reservations stage none.
-    const int64_t prefix = ranked && backing_bound == 0 && attempted >= kMinOrderedVictims
+    const int64_t prefix = ranked && counts[3] == 0 && attempted >= kMinOrderedVictims
                                ? std::min(prefix_read.rows, attempted) : 0;
     const int64_t remaining = attempted - prefix;
     if (deferred_sources && !duplex && remaining && (!ranked || backing_bound == 0)) {

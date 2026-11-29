@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "cache_batch.cuh"
+#include "cache_row_copy.cuh"
 #include "table_operation/kernels.cuh"
 
 namespace dyn_emb {
@@ -197,40 +198,30 @@ __device__ void read_cache_prefix(CacheReadPrefix prefix, int64_t live) {
   const int64_t rows = prefix.rows < live ? prefix.rows : live;
   for (int64_t first = int64_t(blockIdx.x) * warps * rows_per_warp + warp;
        first < rows; first += int64_t(prefix.blocks) * warps * rows_per_warp) {
-    uint4 payload[rows_per_warp];
-    const uint4 *source[rows_per_warp];
+    CacheTransfer transfers[rows_per_warp];
 #pragma unroll
     for (int j = 0; j < rows_per_warp; ++j) {
       const int64_t row = first + j * warps;
-      source[j] = row < rows ? reinterpret_cast<const uint4 *>(prefix.sources[row]) : nullptr;
-      if (!source[j]) continue;
-      if ((reinterpret_cast<uintptr_t>(source[j]) | reinterpret_cast<uintptr_t>(prefix.staged)) & 15) {
-        memcpy(reinterpret_cast<char *>(prefix.staged) + (row * 32 + lane) * sizeof(uint4),
-               reinterpret_cast<const char *>(source[j]) + lane * sizeof(uint4), sizeof(uint4));
-        source[j] = nullptr;
-      } else {
-        payload[j] = __ldcg(source[j] + lane);
-      }
+      transfers[j].src = row < rows ? reinterpret_cast<const uint4 *>(prefix.sources[row]) : nullptr;
+      transfers[j].dst = row < rows ? prefix.staged + row * 32 : nullptr;
     }
-#pragma unroll
-    for (int j = 0; j < rows_per_warp; ++j) {
-      if (source[j]) prefix.staged[(first + j * warps) * 32 + lane] = payload[j];
-    }
+    copy_cache_transfers<32>(transfers, lane);
   }
 }
 
-// Begin the remaining prefix reads while other CTAs place new keys. Each
-// reader then handles its normal placement work. It holds no cache locks
-// while reading from backing.
+// Reader blocks stay off the placement worklist so PCIe latency cannot
+// delay placement of the keys owned by the first blocks.
 template <typename Table, typename Traits, typename... Args>
 __global__ void place_cache_with_reads(CacheReadPrefix prefix, int64_t first,
                                       int64_t bound, const int64_t *count,
                                       const int64_t *backing_count, Args... args) {
   const int64_t live = counted_limit(count, bound);
-  if (blockIdx.x < prefix.blocks && live >= kMinOrderedVictims &&
-      live > first && !*backing_count)
-    read_cache_prefix(prefix, live - first);
-  insert_and_evict_body<Table, Traits, RankedCacheLru>(args...);
+  if (blockIdx.x < prefix.blocks) {
+    if (live >= kMinOrderedVictims && live > first && !*backing_count)
+      read_cache_prefix(prefix, live - first);
+    return;
+  }
+  insert_and_evict_body<Table, Traits, RankedCacheLru>(args..., prefix.blocks);
 }
 
 template <bool ReadPrefix, typename Table>
@@ -352,7 +343,7 @@ std::optional<EvictionResult> try_ranked_cache_reservation(
         const int64_t first = rank_prefix.rows;
         CacheReadPrefix rest{prefix.sources + first, prefix.staged + first * 32,
                              prefix.rows - first, prefix.blocks};
-        place_cache_with_reads<Table, Traits><<<grid, kThreads, 0, stream>>>(
+        place_cache_with_reads<Table, Traits><<<grid + prefix.blocks, kThreads, 0, stream>>>(
             rest, first, n, live, backing_count.data_ptr<int64_t>(), args...,
             uint64_t{0}, live, status_ptr, RefusedOutput::PackedStatus, ranked);
       } else {

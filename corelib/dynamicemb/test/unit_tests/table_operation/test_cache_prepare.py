@@ -357,11 +357,12 @@ def test_deferred_cache_exchange(width, reserve, has_victims):
         assert torch.equal(backing_rows[physical[:n]], dirty)
 
 
-@pytest.mark.parametrize("width,offset_word,n,empty,missing", [
-    (128, 0, 32768, 0, 0), (128, 1, 33792, 1, 0), (384, 1, 132096, 0, 0),
-    (128, 0, 65536, 1, 1), (128, 0, 65536, 65536, 0),
+@pytest.mark.parametrize("width,offset_word,n,empty,missing,bounded", [
+    (128, 0, 32768, 0, 0, False), (128, 1, 33792, 1, 0, False), (384, 1, 132096, 0, 0, False),
+    (128, 0, 65536, 1, 1, False), (128, 0, 65536, 65536, 0, False),
+    (128, 0, 65536, 65536, 0, True),
 ])
-def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_word, n, empty, missing):
+def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_word, n, empty, missing, bounded):
     bucket = 1024
     cache = get_scored_table([n], bucket_capacity=bucket, enable_overflow=True)
     backing = get_scored_table([4 * n], bucket_capacity=bucket, use_rows=True)
@@ -407,8 +408,17 @@ def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_w
         ("constant", [13.25], None, None, 0.0, False, False), deferred_sources=deferred)
     mutation = (cache.bucket_sizes, cache.overflow_bucket_sizes, cache.score_fn_key_,
                 backing.bucket_sizes, backing.row_counters_, backing.row_limits_, backing.score_fn_key_)
-    # Exercise event edges when the public operator runs on a non-default
-    # caller stream. A mixed batch must finish ordinary initialization before
+    live = n
+    new_count = new[2]
+    if bounded:
+        # A negative backing count means zero admissions. Check both ends of
+        # the live range by giving the padded tail valid, recognizable rows.
+        live = 32769
+        count.fill_(live)
+        new_count = torch.full_like(new_count, -1)
+        deferred[live:] = deferred[:1].clone()
+        staged[2].fill_(-4321)
+    # Exercise the public operator on a non-default caller stream. A mixed batch must finish ordinary initialization before
     # any backing row is reassigned.
     caller = torch.cuda.Stream()
     caller.wait_stream(torch.cuda.current_stream())
@@ -416,7 +426,7 @@ def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_w
         result = exchange_cache_storage(
             cache_map, backing_map, layout(cached), layout(backing_rows), mutation,
             (None, ScorePolicy.GLOBAL_TIMER), const, (staged[0], staged[1], None, pos, count),
-            (new[0], new[1], new[3], new[2]), staged[2], slots, False, False,
+            (new[0], new[1], new[3], new_count), staged[2], slots, False, False,
             deferred_sources=deferred, backing_on_host=True)
     torch.cuda.current_stream().wait_stream(caller)
     assert int(new[2]) == missing
@@ -425,13 +435,17 @@ def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_w
         _, found, row = backing.lookup(keys[-missing:], torch.zeros_like(keys[-missing:]), score)
         assert bool(found.all())
         assert torch.equal(backing_rows.to(device)[row], truth[-missing:])
-    assert result[:3] == (n, n - empty, 0)
-    assert slots.unique().numel() == n
-    assert torch.equal(staged[2], truth[n:]) and torch.equal(cached[slots], truth[n:])
+    assert result[:3] == (live, n - empty, 0)
+    if bounded:
+        assert (staged[2][live:] == -4321).all()
+    slots = slots[:live]
+    assert slots.unique().numel() == live
+    assert torch.equal(staged[2][:live], truth[n:n + live])
+    assert torch.equal(cached[slots], truth[n:n + live])
     backing_result = backing_rows.to(device)[physical[:n]]
     assert torch.equal(backing_result[:n - empty], dirty)
     assert torch.equal(backing_result[n - empty:], truth[n - empty:n])
-    assert int(cache._ref_counter.sum()) == n and torch.all(cache._ref_counter[slots] == 1)
+    assert int(cache._ref_counter.sum()) == live and torch.all(cache._ref_counter[slots] == 1)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float8_e4m3fn])

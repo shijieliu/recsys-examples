@@ -853,7 +853,8 @@ __device__ __forceinline__ void insert_and_evict_body(
     int32_t *__restrict__ ovf_counter,
     int64_t const *__restrict__ ovf_output_offsets, uint64_t cur_ts,
     int64_t const *__restrict__ num_valid, int64_t *refused = nullptr,
-    RefusedOutput refused_output = RefusedOutput::PinnedFlag, Evictor evictor = {}) {
+    RefusedOutput refused_output = RefusedOutput::PinnedFlag, Evictor evictor = {},
+    int read_blocks = 0) {
 
   using KeyType = typename Table::KeyType;
   using Bucket = typename Table::BucketType;
@@ -872,7 +873,10 @@ __device__ __forceinline__ void insert_and_evict_body(
   static_assert(ProbingGroupSize == 1 || ProbingGroupSize == 32);
   static_assert(ProbingGroupSize == 1 || KernelTraits::CompactTileSize == 1);
 
-  auto tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  // Cache exchange can reserve leading blocks for independent PCIe reads.
+  const int64_t placement_block = static_cast<int64_t>(blockIdx.x) - read_blocks;
+  const int64_t placement_blocks = static_cast<int64_t>(gridDim.x) - read_blocks;
+  auto tid = placement_block * blockDim.x + threadIdx.x;
   // The live prefix may end mid-warp. A one-lane tile keeps the eviction
   // ballot valid for every length.
   const int64_t n = counted_limit(num_valid, batch);
@@ -888,7 +892,7 @@ __device__ __forceinline__ void insert_and_evict_body(
   __shared__ ScoreType sm_scores[BlockSize * BufferDim];
 
   for (int64_t i = tid / ProbingGroupSize; i < n;
-       i += int64_t(gridDim.x) * blockDim.x / ProbingGroupSize) {
+       i += placement_blocks * blockDim.x / ProbingGroupSize) {
 
     KeyType key = input_keys[i];
 
