@@ -488,6 +488,29 @@ void reset_ftrl_states(at::Tensor dst,
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// A sequence gradient has unit weight. Keep only the source row and unique
+// id in the radix worklist. Sorting the high bits preserves occurrence order.
+template <typename IndexT>
+__global__ void pack_sequence_gradient_rows(
+    const IndexT *inverse, const int32_t *grad_rows, uint64_t *order, int64_t n) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) {
+    const uint32_t row = grad_rows ? grad_rows[i] : i;
+    order[i] = (uint64_t(inverse[i]) << 32) | row;
+  }
+}
+
+template <typename IndexT>
+__global__ void unpack_sequence_gradient_rows(
+    const uint64_t *order, IndexT *ids, GradInfo<IndexT> *infos, int64_t n) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) {
+    const uint64_t packed = order[i];
+    ids[i] = packed >> 32;
+    infos[i] = {static_cast<IndexT>(uint32_t(packed)), 1.0f};
+  }
+}
+
 at::Tensor
 reduce_grads_impl(at::Tensor inverse_index, at::Tensor grads, int64_t num_unique,
              int batch_size, int64_t out_dim,
@@ -627,6 +650,33 @@ reduce_grads_impl(at::Tensor inverse_index, at::Tensor grads, int64_t num_unique
           : 1;
   DISPATCH_INTEGER_DATATYPE_FUNCTION(index_dtype, index_t, [&] {
     using Info = dyn_emb::GradInfo<index_t>;
+
+    if (!offs_opt && !cache_sgd && num_keys >= 65536 &&
+        num_keys <= INT32_MAX && num_unique <= INT32_MAX && grads.size(0) <= INT32_MAX) {
+      const int grid = (num_keys + kBlockSize - 1) / kBlockSize;
+      auto keys = at::empty_like(inverse_index);
+      auto order = at::empty_like(inverse_index);
+      auto *in = reinterpret_cast<uint64_t *>(keys.data_ptr());
+      auto *out = reinterpret_cast<uint64_t *>(order.data_ptr());
+      pack_sequence_gradient_rows<<<grid, kBlockSize, 0, stream>>>(
+          get_pointer<const index_t>(inverse_index), d_grad_rows, in, num_keys);
+      DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+      size_t bytes = 0;
+      auto sort = [&](void *tmp) {
+        return cub::DeviceRadixSort::SortKeys(tmp, bytes, in, out, num_keys, 32, 32 + end_bit, stream);
+      };
+      C10_CUDA_CHECK(sort(nullptr));
+      auto tmp = at::empty({static_cast<int64_t>(bytes)}, keys.options().dtype(at::kByte));
+      C10_CUDA_CHECK(sort(tmp.data_ptr()));
+      // Reuse the original packed input allocation for the sorted unique IDs.
+      auto infos = at::empty({int64_t(num_keys * sizeof(Info))}, keys.options().dtype(at::kByte));
+      unpack_sequence_gradient_rows<<<grid, kBlockSize, 0, stream>>>(
+          out, get_pointer<index_t>(keys), get_pointer<Info>(infos), num_keys);
+      DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+      LocalReduce<index_t> reduce(device_, num_keys, out_dim, DataType::Float32);
+      reduce.local_reduce(grads, unique_grads, infos, keys, stream);
+      return;
+    }
 
     // --- Generate grad_infos ---
     at::Tensor grad_infos =
