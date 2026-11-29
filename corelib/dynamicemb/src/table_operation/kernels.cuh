@@ -276,7 +276,7 @@ struct BackingValueLookup {
 
 template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
           bool EnableOverflow = false, bool CachePrefetch = false,
-          bool BackingRows = false, bool SegmentedBacking = false>
+          bool BackingRows = false, bool SegmentedBacking = false, bool GatedTimestamp = false>
 __device__ __forceinline__ void lookup_table_rows(
     int64_t block, int64_t blocks,
     Table table, int64_t const *__restrict__ table_bucket_offsets,
@@ -288,6 +288,7 @@ __device__ __forceinline__ void lookup_table_rows(
     int64_t const *__restrict__ num_valid, CacheLookupRows cache = {},
     BackingValueLookup values = {}) {
   static_assert(!BackingRows || (!EnableOverflow && !CachePrefetch));
+  static_assert(!GatedTimestamp || PolicyType == ScorePolicyType::GlobalTimer);
 
   using KeyType = typename Table::KeyType;
   using Bucket = typename Table::BucketType;
@@ -371,7 +372,11 @@ __device__ __forceinline__ void lookup_table_rows(
     }
     IndexType index = -1;
     if (found) {
-      if constexpr (PolicyType == ScorePolicyType::Const) {
+      if constexpr (GatedTimestamp) {
+        // Each key is unique within its table. The module's table gate orders
+        // slot replacement against this probe; backward may still drop a pin.
+        *bucket.scores(iter) = score;
+      } else if constexpr (PolicyType == ScorePolicyType::Const) {
         // Return the reduction score (frequency for LruLfu; word 0 otherwise),
         // not word 0 which for LruLfu is the timestamp.
         if constexpr (!CachePrefetch && !BackingRows)
@@ -421,7 +426,9 @@ __device__ __forceinline__ void lookup_table_rows(
             const auto flat = table.capacity() + t_id * ovf_bucket.capacity() + local;
             atomicAdd(cache.counter + flat, 1);
           }
-          if constexpr (PolicyType == ScorePolicyType::Const) {
+          if constexpr (GatedTimestamp) {
+            *ovf_bucket.scores(local) = score;
+          } else if constexpr (PolicyType == ScorePolicyType::Const) {
             // Reduction score (frequency for LruLfu), not word 0 (timestamp).
             if constexpr (!CachePrefetch)
               score = *ovf_bucket.reduction_score(local);
@@ -470,7 +477,7 @@ __global__ void table_lookup_kernel(
       num_valid, cache, values);
 }
 
-template <typename Table>
+template <bool GatedTimestamp, typename Table>
 __global__ void lookup_cache_and_backing_rows(
     Table main, const int64_t *main_offsets, Table overflow, const int64_t *overflow_offsets,
     Table backing, const int64_t *backing_offsets, const typename Table::KeyType *keys,
@@ -485,11 +492,11 @@ __global__ void lookup_cache_and_backing_rows(
   const int64_t tiles = gridDim.x / (group + 1);
   const int role = blockIdx.x % (group + 1);
   if (role == group) {
-    lookup_table_rows<Table, 1, policy, false, false, true, true>(
+    lookup_table_rows<Table, 1, policy, false, false, true, true, GatedTimestamp>(
         tile, tiles, backing, backing_offsets, batch, keys, nullptr, nullptr, addresses,
         nullptr, nullptr, Table{}, nullptr, nullptr, cache, values);
   } else {
-    lookup_table_rows<Table, group, policy, true, true>(
+    lookup_table_rows<Table, group, policy, true, true, false, false, GatedTimestamp>(
         tile * group + role, tiles * group, main, main_offsets, batch, keys, nullptr,
         misses, slots, nullptr, nullptr, overflow, overflow_offsets, nullptr, cache);
   }

@@ -192,10 +192,14 @@ static void table_lookup_with_overflow_single_score(
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             max_emb, max_value, static_cast<int64_t>(c10::elementSize(dtype))};
         const int64_t tiles = (num_total + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        lookup_cache_and_backing_rows<<<tiles * 9, BLOCK_SIZE, 0, stream>>>(
-            table, table_bucket_offsets_ptr, ovf_table, ovf_output_offsets_ptr,
-            backing, offsets.data_ptr<int64_t>(), keys_ptr, num_total, cache,
-            founds_ptr, indices_ptr, values, joint->addresses.data_ptr<int64_t>());
+        const auto launch_joint = [&](auto gated) {
+          lookup_cache_and_backing_rows<decltype(gated)::value><<<tiles * 9, BLOCK_SIZE, 0, stream>>>(
+              table, table_bucket_offsets_ptr, ovf_table, ovf_output_offsets_ptr,
+              backing, offsets.data_ptr<int64_t>(), keys_ptr, num_total, cache,
+              founds_ptr, indices_ptr, values, joint->addresses.data_ptr<int64_t>());
+        };
+        if (joint->gated) launch_joint(std::true_type{});
+        else launch_joint(std::false_type{});
         return;
       }
     }

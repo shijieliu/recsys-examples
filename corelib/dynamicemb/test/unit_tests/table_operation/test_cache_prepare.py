@@ -258,7 +258,8 @@ def test_dense_copy_retains_rng_sequence(mode, params, row_bytes, defer):
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-def test_joint_timestamped_cache_probe(mixed):
+@pytest.mark.parametrize("gated", [False, True])
+def test_joint_timestamped_cache_probe(mixed, gated):
     live = 4101
     keys = torch.arange(1, live + 8, device="cuda", dtype=torch.long)
     ids = (keys > 2049).long() * 2
@@ -280,7 +281,7 @@ def test_joint_timestamped_cache_probe(mixed):
     def run(sources):
         return prepare_cache_lookup(
             keys, _ids([0, 2049, 2049, live]), *maps, layout, clock, clock,
-            ("constant", [2.5], None, None, 0.0, False, False), deferred_sources=sources)
+            ("constant", [2.5], None, None, 0.0, False, False), deferred_sources=sources, gated=gated)
     ref = run(None)
     def stamped(table):
         # CONST insertion left timestamp words zero. Compare which resident

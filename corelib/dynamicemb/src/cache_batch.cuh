@@ -54,6 +54,7 @@ struct JointBackingLookup {
   const BackingLookupMap &map;
   const CacheValueLayout &layout;
   at::Tensor addresses;
+  bool gated;
 };
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> lookup_cache_rows(

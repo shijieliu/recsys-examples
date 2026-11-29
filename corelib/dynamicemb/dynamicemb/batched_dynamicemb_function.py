@@ -539,6 +539,7 @@ def _prefetch_cache_path(
                     accumulated_frequency if admitter is not None else None,
                     score_input,
                     deferred_sources=deferred_sources,
+                    gated=gated,
                 )
             )
 
