@@ -545,6 +545,7 @@ def _prefetch_cache_path(
                     score_input,
                     deferred_sources=deferred_sources,
                     gated=gated,
+                    cache_sizes=(table.bucket_sizes, table.overflow_bucket_sizes),
                 )
             )
 

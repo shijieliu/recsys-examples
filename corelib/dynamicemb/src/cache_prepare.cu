@@ -285,7 +285,8 @@ PrepareResult prepare_cache_lookup(
     const BackingLookupMap &backing, const CacheValueLayout &layout,
     const CacheScoreArg &cache_score, const CacheScoreArg &backing_score,
     const InitializerSpec &init, CacheOptionalTensor weights,
-    CacheOptionalTensor scores, CacheOptionalTensor deferred_sources, bool gated) {
+    CacheOptionalTensor scores, CacheOptionalTensor deferred_sources, bool gated,
+    CacheBucketSizes cache_sizes) {
   const auto &[main, buckets, bucket_capacity, pins, overflow, overflow_capacity,
                overflow_offsets, score_words, global_caps] = cache;
   const auto &[back_table, back_buckets, back_capacity, back_rows, back_words,
@@ -346,7 +347,7 @@ PrepareResult prepare_cache_lookup(
       std::get<1>(cache_score) == ScorePolicyType::GlobalTimer &&
       policy == ScorePolicyType::GlobalTimer &&
       !back_table.is_alias_of(main) && !back_table.is_alias_of(overflow)) {
-    joint.emplace(JointBackingLookup{backing, layout, at::empty_like(keys, keys.options().dtype(at::kLong)), gated});
+    joint.emplace(JointBackingLookup{backing, layout, at::empty_like(keys, keys.options().dtype(at::kLong)), gated, cache_sizes});
   }
   auto [cache_miss, slots, tids] = lookup_cache_rows(
       keys, key_offsets, cache, cache_score, {}, {}, joint ? &*joint : nullptr);
@@ -420,5 +421,5 @@ void bind_cache_prepare(py::module &m) {
         py::arg("backing_map"), py::arg("value_layout"), py::arg("cache_score"),
         py::arg("backing_score"), py::arg("initializer"), py::arg("weights") = py::none(),
         py::arg("scores") = py::none(), py::arg("deferred_sources") = py::none(),
-        py::arg("gated") = false);
+        py::arg("gated") = false, py::arg("cache_sizes") = py::none());
 }

@@ -94,6 +94,8 @@ struct CacheLookupRows {
   int num_tables;
   int64_t *table_ids;
   int32_t *counter;
+  const int *sizes = nullptr;
+  const int *overflow_sizes = nullptr;
 };
 
 // A full main bucket is a common negative probe during cache churn. Its
@@ -154,7 +156,7 @@ __device__ __forceinline__ int64_t cache_warp_find(
 // Encode the four 4-slot words of a digest vector. For each word, bits 0..3
 // identify candidate keys and bits 4..7 identify possible empty slots. This
 // matches Bucket::probe's order even when the key has the empty-slot digest.
-template <typename Bucket>
+template <typename Bucket, bool Full = false>
 __device__ __forceinline__ uint32_t pack_probe_candidates(
     uint4 digests, uint32_t target, uint32_t empty) {
   using Comparator = typename Bucket::VectorComparator;
@@ -163,7 +165,7 @@ __device__ __forceinline__ uint32_t pack_probe_candidates(
 #pragma unroll
   for (int w = 0; w < 4; ++w) {
     const uint32_t matches = Comparator::compare(words[w], target);
-    const uint32_t vacancies = Comparator::compare(words[w], empty);
+    const uint32_t vacancies = Full ? 0 : Comparator::compare(words[w], empty);
     const uint32_t flags = matches | (vacancies << 4);
     // The four byte weights 1, 2, 4, 8 gather the low and high flags into
     // separate nibbles in the high byte of the product.
@@ -175,7 +177,7 @@ __device__ __forceinline__ uint32_t pack_probe_candidates(
 // Each lane reads 16 adjacent digests. The group may occupy part of a warp,
 // allowing different groups to look up independent keys.
 // Within a group, the earliest lane with a match or empty slot wins.
-template <int Width, int Lanes, typename Bucket>
+template <int Width, int Lanes, bool Full = false, typename Bucket>
 __device__ __forceinline__ int find_packed_cache_slot(
     Bucket bucket, typename Bucket::KeyType key, int64_t hash) {
   static_assert((Width == 128 || Width == 1024) && (Lanes == 8 || Lanes == 32));
@@ -190,7 +192,7 @@ __device__ __forceinline__ int find_packed_cache_slot(
 #pragma unroll
   for (int wave = 0; wave < vectors_per_bucket; wave += Lanes) {
     const int vector = (start + wave + lane) & (vectors_per_bucket - 1);
-    auto flags = pack_probe_candidates<Bucket>(vectors[vector], target, empty);
+    auto flags = pack_probe_candidates<Bucket, Full>(vectors[vector], target, empty);
     int result = -1;
     bool stop = false;
     while (flags) {
@@ -198,12 +200,12 @@ __device__ __forceinline__ int find_packed_cache_slot(
       const int slot = vector * 16 + (bit / 8) * 4 + (bit & 3);
       const auto existing = reinterpret_cast<typename Bucket::AtomicKey *>(bucket.keys(slot))
                                 ->load(cuda::std::memory_order_relaxed);
-      if ((bit & 4) == 0 && existing == key) {
+      if ((Full || (bit & 4) == 0) && existing == key) {
         result = slot;
         stop = true;
         break;
       }
-      if ((bit & 4) && existing == Bucket::empty_key()) {
+      if (!Full && (bit & 4) && existing == Bucket::empty_key()) {
         stop = true;
         break;
       }
@@ -351,11 +353,20 @@ __device__ __forceinline__ void lookup_table_rows(
       // Byte views of a valid table may start eight bytes into an allocation.
       const bool packed = bucket.capacity() == 1024 &&
                           (reinterpret_cast<uintptr_t>(bucket.digests(0)) & 15) == 0;
-      iter = packed ? find_packed_cache_slot<1024, group>(bucket, key, hashcode)
-                    : cache_warp_find<false, false, group>(bucket, key, hashcode);
+      // The table gate excludes placement and erasure while probing. A full
+      // bucket cannot terminate at a vacant slot, and an empty overflow
+      // bucket cannot contain this key.
+      const bool full = GatedTimestamp && cache.sizes && cache.sizes[bucket_id] == 1024;
+      if (packed && full)
+        iter = find_packed_cache_slot<1024, group, true>(bucket, key, hashcode);
+      else if (packed)
+        iter = find_packed_cache_slot<1024, group>(bucket, key, hashcode);
+      else
+        iter = cache_warp_find<false, false, group>(bucket, key, hashcode);
       found = iter >= 0;
       if (!found) {
-        overflow_slot = cache_warp_find<true, false, group>(ovf_table[t_id], key, hashcode);
+        if (!GatedTimestamp || !cache.overflow_sizes || cache.overflow_sizes[t_id])
+          overflow_slot = cache_warp_find<true, false, group>(ovf_table[t_id], key, hashcode);
         checked_overflow = true;
       }
       if (!leader) continue;

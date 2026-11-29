@@ -372,6 +372,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> lookup_cache_rows(
     CacheLookupRows cache{key_table_offsets.data_ptr<int64_t>(),
                           static_cast<int>(tables), table_ids.data_ptr<int64_t>(),
                           counter.data_ptr<int32_t>()};
+    if (joint && joint->gated && joint->sizes) {
+      const auto &[sizes, overflow_sizes] = *joint->sizes;
+      check_vector(sizes, "cache bucket sizes", at::kInt);
+      check_vector(overflow_sizes, "cache overflow sizes", at::kInt);
+      TORCH_CHECK(sizes.numel() == main_slots / bucket_capacity && overflow_sizes.numel() == tables,
+                  "expected one occupancy count per main and overflow bucket");
+      cache.sizes = sizes.data_ptr<int>();
+      cache.overflow_sizes = overflow_sizes.data_ptr<int>();
+    }
     table_lookup_with_overflow_single_score<true>(
         table_storage, table_bucket_offsets, bucket_capacity, keys, {},
         score_input, policy_type, {}, miss, slots, ovf_storage,

@@ -50,11 +50,14 @@ struct BackingValueAddresses {
   at::Tensor backing;
   CacheOptionalTensor layout_tags, sources;
 };
+using CacheBucketSizes = std::optional<std::tuple<at::Tensor, at::Tensor>>;
+
 struct JointBackingLookup {
   const BackingLookupMap &map;
   const CacheValueLayout &layout;
   at::Tensor addresses;
   bool gated;
+  CacheBucketSizes sizes;
 };
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> lookup_cache_rows(
