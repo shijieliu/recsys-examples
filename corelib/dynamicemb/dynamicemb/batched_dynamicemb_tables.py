@@ -1332,7 +1332,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             if (
                 getattr(prefetch, "__func__", None) is BatchedDynamicEmbeddingTablesV2._default_prefetch
                 and self._storage_layout == StorageLayout.CACHING
-                and self._optimizer_type == EmbOptimType.SGD
+                and self._optimizer_type in (EmbOptimType.SGD, EmbOptimType.EXACT_SGD)
                 and self.output_alloc is None
                 and not layout.is_pooling
                 and layout.common_D == 128

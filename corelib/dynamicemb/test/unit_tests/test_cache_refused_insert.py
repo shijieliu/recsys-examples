@@ -49,7 +49,7 @@ def nan_for_unwritten_memory():
     torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
 
 
-def make_model(cache_rows=CACHE_ROWS, dim=DIM):
+def make_model(cache_rows=CACHE_ROWS, dim=DIM, optimizer=EmbOptimType.SGD):
     assert torch.cuda.is_available()
     options = [
         DynamicEmbTableOptions(
@@ -75,7 +75,7 @@ def make_model(cache_rows=CACHE_ROWS, dim=DIM):
         feature_table_map=[0],
         output_dtype=torch.float32,
         pooling_mode=DynamicEmbPoolingMode.NONE,
-        optimizer=EmbOptimType.SGD,
+        optimizer=optimizer,
         learning_rate=0.25,
     )
     cache = model._cache
@@ -448,8 +448,9 @@ def test_cached_timestamp_probe_keeps_pins_across_prefetch_streams(monkeypatch):
     assert seen == [(True, True)] * 3
 
 
-def test_cache_sequence_keeps_queued_and_allocated_outputs_late(monkeypatch):
-    model = make_model(cache_rows=32768, dim=128)
+@pytest.mark.parametrize("optimizer", [EmbOptimType.SGD, EmbOptimType.EXACT_SGD])
+def test_cache_sequence_keeps_queued_and_allocated_outputs_late(monkeypatch, optimizer):
+    model = make_model(cache_rows=32768, dim=128, optimizer=optimizer)
     keys = torch.arange(4096, device="cuda").repeat(12)
     offsets = keys.new_tensor([0, keys.numel()])
     native = lookup.exchange_cache_storage
