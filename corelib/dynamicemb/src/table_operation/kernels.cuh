@@ -172,19 +172,24 @@ __device__ __forceinline__ uint32_t pack_probe_candidates(
   return packed;
 }
 
-// One warp spans 512 contiguous digests in each of two probe rounds.
-// Keep the four-slot key-before-empty order of LinearBucket::probe.
-template <typename Bucket>
-__device__ __forceinline__ int find_cache_slot_1024(
+// Each lane reads 16 adjacent digests. Training uses a full warp for one
+// key. Evaluation uses independent eight-lane groups for four keys per warp.
+// Within a group, the earliest lane with a match or empty slot wins.
+template <int Width, int Lanes, typename Bucket>
+__device__ __forceinline__ int find_packed_cache_slot(
     Bucket bucket, typename Bucket::KeyType key, int64_t hash) {
-  const int lane = threadIdx.x & 31;
-  const int start = (hash & 1023) / 16;
+  static_assert((Width == 128 || Width == 1024) && (Lanes == 8 || Lanes == 32));
+  constexpr int vectors_per_bucket = Width / 16;
+  static_assert(vectors_per_bucket % Lanes == 0);
+  const int lane = threadIdx.x & (Lanes - 1);
+  const unsigned mask = (0xffffffffu >> (32 - Lanes)) << ((threadIdx.x & 31) & ~(Lanes - 1));
+  const int start = (hash & (Width - 1)) / 16;
   const auto *vectors = reinterpret_cast<const uint4 *>(bucket.digests(0));
   const uint32_t target = Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash));
   const uint32_t empty = Bucket::digest_to_vector(Bucket::empty_digest());
 #pragma unroll
-  for (int wave = 0; wave < 64; wave += 32) {
-    const int vector = (start + wave + lane) & 63;
+  for (int wave = 0; wave < vectors_per_bucket; wave += Lanes) {
+    const int vector = (start + wave + lane) & (vectors_per_bucket - 1);
     auto flags = pack_probe_candidates<Bucket>(vectors[vector], target, empty);
     int result = -1;
     bool stop = false;
@@ -204,8 +209,8 @@ __device__ __forceinline__ int find_cache_slot_1024(
       }
       flags &= flags - 1;
     }
-    const unsigned stopped = __ballot_sync(0xffffffff, stop);
-    if (stopped) return __shfl_sync(0xffffffff, result, __ffs(stopped) - 1);
+    const unsigned stopped = __ballot_sync(mask, stop);
+    if (stopped) return __shfl_sync(mask, result, __ffs(stopped) - 1);
   }
   return -1;
 }
@@ -339,7 +344,7 @@ __global__ void table_lookup_kernel(
     bool checked_overflow = false;
     Iter overflow_slot = -1;
     if constexpr (cooperative) {
-      iter = bucket.capacity() == 1024 ? find_cache_slot_1024(bucket, key, hashcode)
+      iter = bucket.capacity() == 1024 ? find_packed_cache_slot<1024, 32>(bucket, key, hashcode)
                                        : cache_warp_find<false>(bucket, key, hashcode);
       found = iter >= 0;
       if (!found) {

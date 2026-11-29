@@ -477,8 +477,8 @@ def test_pinned_pool_rows(dim, mode, weighted):
     "dtype,host_n,device_n",
     [(torch.float32, None, 8), (torch.float16, 8, 9), (torch.uint8, 9, 8)],
 )
-@pytest.mark.parametrize("cache_width", [128, 1024])
-def test_eval_lookup_copies_final_rows(dtype, host_n, device_n, cache_width):
+@pytest.mark.parametrize("cache_width,offset_map", [(128, None), (1024, None), (1024, "cache"), (1024, "backing")])
+def test_eval_lookup_copies_final_rows(dtype, host_n, device_n, cache_width, offset_map):
     from dynamicemb_extensions import flagged_compact, lookup_embedding_rows
 
     args, backing_buffers, _, backing, _ = _fixture(dtype)
@@ -491,10 +491,13 @@ def test_eval_lookup_copies_final_rows(dtype, host_n, device_n, cache_width):
     )
     const = ScoreArg("score", None, ScorePolicy.CONST)
     resident = torch.arange(1, cache_width + 1, device="cuda")
+    # Key 10 already has a backing value. Its pinned-cache overflow value
+    # must win, just as a primary hit wins over both lower tiers.
+    resident[9] = cache_width + 1
     second = torch.ones_like(resident)
     cache.increment_counter(cache.insert(resident, second, const), second)
     overflow_slot, *_ = cache.insert_and_evict_with_counter_and_overflow(
-        _ids([9000]), _ids([1]), ScoreArg("score", _ids([1]), ScorePolicy.ASSIGN)
+        _ids([10]), _ids([1]), ScoreArg("score", _ids([1]), ScorePolicy.ASSIGN)
     )
     assert overflow_slot.item() >= cache_width
     counts_before = cache._ref_counter.clone()
@@ -507,11 +510,23 @@ def test_eval_lookup_copies_final_rows(dtype, host_n, device_n, cache_width):
         cache.table_storage_, cache.table_bucket_offsets_, cache.bucket_capacity_,
         None, cache.num_scores_, cache.table_global_capacities_,
     )
+    if offset_map is not None:
+        # Eight-byte alignment supports atomic keys and the four-byte digest
+        # path. A packed sixteen-byte digest read would be misaligned.
+        mapping = cache_map if offset_map == "cache" else backing_map
+        raw = mapping[0]
+        shifted = torch.empty(raw.numel() + 8, device=raw.device, dtype=raw.dtype)[8:]
+        shifted.copy_(raw)
+        assert shifted.data_ptr() % 16 == 8
+        if offset_map == "cache":
+            cache_map = (shifted, *mapping[1:])
+        else:
+            backing_map = (shifted, *mapping[1:])
     overflow = (
         cache.overflow_table_storage_, cache.overflow_bucket_capacity_,
         cache.overflow_output_offsets_,
     )
-    keys = _ids([12, 9000, 12, 12, 13, 11, 8999, 9000, 999])
+    keys = _ids([12, 10, 12, 12, 13, 11, 8999, 10, 999])
     # The last table ID is deliberately invalid and outside the live prefix.
     tids = _ids([0, 1, 1, 1, 0, 0, 1, 1, 99999])
     values, missing, hits = lookup_embedding_rows(

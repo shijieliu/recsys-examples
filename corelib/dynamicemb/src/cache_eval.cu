@@ -31,6 +31,30 @@ using Table = LinearBucketTable<LinearBucket<uint64_t>>;
 using EvalMap = std::tuple<BackingLookupMap, CacheValueLayout>;
 using OverflowMap = std::tuple<at::Tensor, int64_t, at::Tensor>;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// The aligned D128 result is written once. Give these stores lower L2
+// retention priority than the table rows reused by subsequent lookups.
+__device__ __forceinline__ void copy_streamed_eval_512(
+    const uint8_t *src, uint8_t *dst, int lane) {
+  const auto *from = reinterpret_cast<const uint4 *>(src) + lane;
+  auto *to = reinterpret_cast<uint4 *>(dst) + lane;
+  constexpr int vectors_per_lane = 512 / (kEvalLanes * sizeof(uint4));
+  static_assert(512 % (kEvalLanes * sizeof(uint4)) == 0);
+  uint4 vectors[vectors_per_lane];
+#pragma unroll
+  for (int i = 0; i < vectors_per_lane; ++i) vectors[i] = from[i * kEvalLanes];
+  uint64_t hint;
+  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(hint));
+#pragma unroll
+  for (int i = 0; i < vectors_per_lane; ++i) {
+    const auto v = vectors[i];
+    asm volatile("st.global.L2::cache_hint.v4.b32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(to + i * kEvalLanes), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w),
+                    "l"(hint) : "memory");
+  }
+}
+#endif
+
 // These views refer to the existing bucket and value buffers. The cache stores
 // its values at local slot IDs. A backing table can map a global slot to a row.
 struct EvalTier {
@@ -38,7 +62,7 @@ struct EvalTier {
   const int64_t *buckets, *rows, *ptrs, *emb_dims, *value_dims;
   int64_t emb_dim, value_dim;
 
-  template <int MainWidth = 0, int OverflowWidth = 0>
+  template <int MainWidth = 0, int OverflowWidth = 0, bool Packed = false>
   __device__ int64_t find(uint64_t key, int64_t hash, int64_t tid,
                           Table overflow = {}, const int64_t *ovf_offsets = nullptr) const {
     // Specialize each probe's divisor only when dispatch validated its layout.
@@ -48,7 +72,11 @@ struct EvalTier {
     int64_t bucket = 0, begin, cap;
     main.home_bucket(buckets, tid, hash, &bucket, &begin, &cap);
     if (!cap) return -1;
-    auto slot = cache_warp_find<false, false, kEvalLanes>(main[bucket], key, hash);
+    int64_t slot;
+    if constexpr (Packed)
+      slot = find_packed_cache_slot<MainWidth, kEvalLanes>(main[bucket], key, hash);
+    else
+      slot = cache_warp_find<false, false, kEvalLanes>(main[bucket], key, hash);
     if (slot >= 0) {
       const int64_t width = main.bucket_capacity();
       return rows ? rows[bucket * width + slot] : (bucket - begin) * width + slot;
@@ -80,7 +108,7 @@ constexpr int kMinCacheEvalBlocks = 6;
 constexpr int kMinCacheEvalBlocks = 1;
 #endif
 
-template <bool Segmented, int CacheWidth = 0, int BackingWidth = 0>
+template <bool Segmented, int CacheWidth = 0, int BackingWidth = 0, bool Packed = false>
 __global__ __launch_bounds__(256, kMinCacheEvalBlocks) void lookup_cached_embedding_rows_kernel(
     EvalTier primary, Table overflow, const int64_t *ovf_offsets, EvalTier backing,
     const uint64_t *keys, const int64_t *tids, const int64_t *num_valid,
@@ -104,10 +132,10 @@ __global__ __launch_bounds__(256, kMinCacheEvalBlocks) void lookup_cached_embedd
   const auto key = keys[i];
   const auto hash = Table::hash(key);
   const bool valid = Table::BucketType::is_valid(key);
-  int64_t row = valid ? primary.find<CacheWidth, 3 * CacheWidth>(key, hash, tid, overflow, ovf_offsets) : -1;
+  int64_t row = valid ? primary.find<CacheWidth, 3 * CacheWidth, Packed>(key, hash, tid, overflow, ovf_offsets) : -1;
   const bool hit = row >= 0;
   if (hits && !lane) hits[i] = hit;
-  if (!hit && valid) row = backing.find<BackingWidth>(key, hash, tid);
+  if (!hit && valid) row = backing.find<BackingWidth, 0, Packed>(key, hash, tid);
   if (missing && !lane) missing[i] = row < 0;
   const uint8_t *src = nullptr;
   int64_t bytes;
@@ -122,7 +150,16 @@ __global__ __launch_bounds__(256, kMinCacheEvalBlocks) void lookup_cached_embedd
     src = defaults + tid * default_stride;
     bytes = primary.emb_dim * word_bytes;
   }
-  copy_cache_region(src, output + i * primary.emb_dim * word_bytes, bytes, lane, kEvalLanes);
+  auto *dst = output + i * primary.emb_dim * word_bytes;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (Packed) {
+    if (bytes == 512 && !((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15)) {
+      copy_streamed_eval_512(src, dst, lane);
+      return;
+    }
+  }
+#endif
+  copy_cache_region(src, dst, bytes, lane, kEvalLanes);
 }
 
 // Most warps lie inside one table. For up to 32 tables, each lane reads
@@ -209,25 +246,8 @@ __global__ void lookup_hbm_embedding_rows_kernel(
     if (addr) {
       auto *dst = output + (base + j) * tier.emb_dim * word_bytes;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-      // Publish each 512-byte result using aligned vectors.
-      // Give streamed output lower L2 retention priority than reusable table rows.
       if (width == 512 && !((addr | reinterpret_cast<uintptr_t>(dst)) & 15)) {
-        const auto *from = reinterpret_cast<const uint4 *>(addr) + lane % kEvalLanes;
-        auto *to = reinterpret_cast<uint4 *>(dst) + lane % kEvalLanes;
-        constexpr int vectors_per_lane = 512 / (kEvalLanes * sizeof(uint4));
-        static_assert(512 % (kEvalLanes * sizeof(uint4)) == 0);
-        uint4 vectors[vectors_per_lane];
-#pragma unroll
-        for (int i = 0; i < vectors_per_lane; ++i) vectors[i] = from[i * kEvalLanes];
-        uint64_t hint;
-        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(hint));
-#pragma unroll
-        for (int i = 0; i < vectors_per_lane; ++i) {
-          const auto v = vectors[i];
-          asm volatile("st.global.L2::cache_hint.v4.b32 [%0], {%1,%2,%3,%4}, %5;"
-                       :: "l"(to + i * kEvalLanes), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w),
-                          "l"(hint) : "memory");
-        }
+        copy_streamed_eval_512(reinterpret_cast<const uint8_t *>(addr), dst, lane % kEvalLanes);
         continue;
       }
 #endif
@@ -618,10 +638,11 @@ std::tuple<at::Tensor, CacheOptionalTensor, CacheOptionalTensor> lookup_embeddin
     const auto *table_ids = table_rows.data_ptr<int64_t>();
     auto *out = static_cast<uint8_t *>(output.data_ptr());
     if (backing_map) {
-      const auto launch = [&](auto segmented, auto fixed_capacity) {
+      const auto launch = [&](auto segmented, auto fixed_capacity, auto packed) {
         constexpr bool from_ranges = decltype(segmented)::value;
         constexpr bool normal_cache = decltype(fixed_capacity)::value;
-        lookup_cached_embedding_rows_kernel<from_ranges, normal_cache ? 1024 : 0, normal_cache ? 128 : 0>
+        lookup_cached_embedding_rows_kernel<from_ranges, normal_cache ? 1024 : 0,
+                                            normal_cache ? 128 : 0, decltype(packed)::value>
             <<<blocks, threads, 0, stream>>>(
             primary, overflow, ovf_offsets, backing, input, table_ids, count, n,
             output.element_size(), out, misses, hits ? hits->data_ptr<bool>() : nullptr,
@@ -629,11 +650,18 @@ std::tuple<at::Tensor, CacheOptionalTensor, CacheOptionalTensor> lookup_embeddin
       };
       if (table_ranges && ovf_offsets && primary.table.bucket_capacity_ == 1024 &&
           backing.table.bucket_capacity_ == 128 && overflow.bucket_capacity_ == 3072) {
-        launch(std::true_type{}, std::true_type{});
+        // A contiguous byte view can be eight-byte aligned. It still has the
+        // same bucket widths, but requires the four-byte digest loads.
+        const auto addresses = reinterpret_cast<uintptr_t>(primary.table.storage_) |
+                               reinterpret_cast<uintptr_t>(backing.table.storage_);
+        if ((addresses & 15) == 0)
+          launch(std::true_type{}, std::true_type{}, std::true_type{});
+        else
+          launch(std::true_type{}, std::true_type{}, std::false_type{});
       } else if (table_ranges) {
-        launch(std::true_type{}, std::false_type{});
+        launch(std::true_type{}, std::false_type{}, std::false_type{});
       } else {
-        launch(std::false_type{}, std::false_type{});
+        launch(std::false_type{}, std::false_type{}, std::false_type{});
       }
     } else {
       TORCH_CHECK(!overflow_map, "direct HBM lookup expects a single map");

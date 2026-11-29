@@ -85,6 +85,30 @@ def test_eval_digest_candidates_preserve_slot_order(early_empty, same_as_empty_d
     if not early_empty:
         torch.testing.assert_close(output[0], values[rows[slot]])
 
+    # Exercise the same chain through the range-based cached kernel. Its
+    # primary has 1024 slots, its overflow 3072, and its backing tier 128.
+    cache = get_scored_table([1024], bucket_capacity=1024, enable_overflow=True)
+    backing = get_scored_table([128], bucket_capacity=128, use_rows=True)
+    probed = cache if width == 1024 else backing
+    probed.table_storage_.copy_(storage)
+    if width == 128:
+        backing.rows_.copy_(rows)
+
+    def tier(t):
+        return ((t.table_storage_, t.table_bucket_offsets_, t.bucket_capacity_,
+                 t.rows_, t.num_scores_, None), layout)
+
+    overflow = (cache.overflow_table_storage_, cache.overflow_bucket_capacity_,
+                cache.overflow_output_offsets_)
+    ranged, misses, hits = lookup_embedding_rows(
+        keys, None, tier(cache), overflow, tier(backing), None, None, True, None,
+        torch.tensor([0, 1], device=keys.device),
+    )
+    assert misses.item() == early_empty
+    assert hits.item() == (width == 1024 and not early_empty)
+    if not early_empty:
+        assert torch.equal(ranged[0], values[slot if width == 1024 else rows[slot]])
+
     # The scored lookup shares this probe. An empty terminator must stop the
     # score write, and an equal digest alone must never select its neighbor.
     score_words = storage[9 * width:17 * width].view(torch.int64)
