@@ -209,6 +209,18 @@ class PrefetchState:
     # prefetch may expand it before this batch's backward runs.
     key_map_generation: int = 0
 
+    # Filled when a synchronous forward has already queued its dense output.
+    sequence_output: Optional[torch.Tensor] = None
+
+    def gather_sequence(self, state: DynamicEmbTableState, shape: Tuple[int, int]) -> None:
+        output = torch.empty(shape, device=self.unique_keys.device, dtype=state.emb_dtype)
+        with torch.cuda.nvtx.range("op:load_from_flat"):
+            load_from_flat_by(
+                state, self.value_row_indices, self.unique_table_ids, self.reverse_indices,
+                output, num_valid=self.num_input,
+            )
+        self.sequence_output = output
+
     def record_stream(self, stream: torch.cuda.Stream) -> None:
         """Marks the per-batch tensors used on ``stream``: a prefetch pipeline
         makes them on its own stream, and the forward that takes them and its
@@ -1320,6 +1332,8 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         pooling_weights,
                         layout.feature_dims_vec4,
                     )
+            elif prefetch_state.sequence_output is not None:
+                output_embs = prefetch_state.sequence_output
             else:
                 alloc = (
                     output_alloc(*layout.sequence_shape(), output_dtype)

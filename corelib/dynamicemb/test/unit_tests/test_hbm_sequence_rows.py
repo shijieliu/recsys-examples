@@ -622,3 +622,55 @@ def test_readonly_eval_handles_eight_byte_offset_bucket_storage(offset_primary, 
     if hybrid:
         expected[[1, 5]] = host[0].to(device)
     torch.testing.assert_close(rows[:7], expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("optimizer", [EmbOptimType.SGD, EmbOptimType.ADAM])
+def test_implicit_hbm_sequence_matches_explicit_prefetch(optimizer):
+    from dynamicemb.key_value_table import store_to_flat
+
+    def model():
+        options = [
+            DynamicEmbTableOptions(
+                dim=128, index_type=torch.int64, embedding_dtype=torch.float32,
+                device_id=torch.cuda.current_device(), max_capacity=4096, bucket_capacity=128,
+                local_hbm_for_values=2**24, score_strategy=DynamicEmbScoreStrategy.NO_EVICTION,
+                initializer_args=DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.DEBUG),
+                caching=False,
+            ) for _ in range(2)
+        ]
+        return BatchedDynamicEmbeddingTablesV2(
+            table_options=options, table_names=["a", "b"], feature_table_map=[0, 1],
+            pooling_mode=DynamicEmbPoolingMode.NONE, output_dtype=torch.float32,
+            optimizer=optimizer, learning_rate=0.1, stochastic_rounding=False,
+        )
+
+    implicit, explicit = model(), model()
+    offsets = torch.tensor([0, 2, 3, 6, 7], device="cuda")
+    # Cold, fully resident, and mixed hit/miss batches. Key 2 is duplicated
+    # within a table and also appears under the other table.
+    for ids in ([2, 41, 2, 3, 2, 41, 7], [2, 41, 2, 3, 2, 41, 7], [5, 41, 2, 3, 5, 41, 7]):
+        keys = torch.tensor(ids, device="cuda")
+        explicit.prefetch(keys, offsets)
+        actual, expected = implicit(keys, offsets), explicit(keys, offsets)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        distinct = len(set(ids[:3])) + len(set(ids[3:]))
+        for m in (implicit, explicit):
+            assert int(m._storage._state.key_index_map._ref_counter.sum()) == distinct
+        grad = torch.arange(actual.numel(), device="cuda").view_as(actual).float() + 1
+        actual.backward(grad)
+        expected.backward(grad)
+        for m in (implicit, explicit):
+            assert int(m._storage._state.key_index_map._ref_counter.sum()) == 0
+
+    # A queued public prefetch only pins rows. Its forward must observe writes
+    # submitted between the two calls, including with gradients disabled.
+    with torch.no_grad():
+        explicit.prefetch(keys, offsets)
+        batch = explicit._prefetch_states[0]
+        state = explicit._storage._state
+        replacement = torch.full((keys.numel(), state.value_dim), 19.0, device="cuda")
+        store_to_flat(state, batch.value_row_indices, batch.unique_table_ids, replacement,
+                      num_valid=batch.num_unique)
+        actual = explicit(keys, offsets)
+        torch.testing.assert_close(actual, torch.full_like(actual, 19.0))
+        assert int(state.key_index_map._ref_counter.sum()) == 0

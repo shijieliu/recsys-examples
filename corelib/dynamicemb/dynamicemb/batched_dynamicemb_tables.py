@@ -1303,12 +1303,26 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 "BatchedDynamicEmbeddingTables does not support training when some tables are in eval mode."
             )
 
-        if not self._prefetch_states:
+        immediate = not self._prefetch_states
+        if immediate:
             self.prefetch(
                 indices, offsets, frequency_counters=frequency_counters, scores=scores
             )
         prefetch_state = self._prefetch_states.popleft()
-        prefetch_state.record_stream(torch.cuda.current_stream())
+        try:
+            if (
+                immediate
+                and prefetch_state.storage_mode == StorageMode.HBM_DIRECT
+                and not layout.is_pooling
+                and self.output_alloc is None
+                and prefetch_state.non_admitted is None
+                and self.output_dtype == self._storage._state.emb_dtype
+            ):
+                prefetch_state.gather_sequence(self._storage._state, layout.sequence_shape())
+        finally:
+            # The local state owns its tensors through submission. Record the
+            # consuming stream before releasing them, including on exceptions.
+            prefetch_state.record_stream(torch.cuda.current_stream())
 
         res = DynamicEmbeddingFunction.apply(
             prefetch_state,

@@ -22,6 +22,7 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include <cstdint>
 #include <cub/cub.cuh>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_output_iterator.h>
 #include <thrust/iterator/zip_iterator.h>
 #include <thrust/tuple.h>
 #include <utility>
@@ -81,6 +82,15 @@ void select_index_async(int64_t num_items, FlagsIteratorT d_flags, T *d_output,
                              stream);
 }
 
+template <size_t... Is>
+struct GatherSelectedFields {
+  const int64_t *fields[sizeof...(Is)];
+
+  __host__ __device__ auto operator()(int64_t i) const {
+    return thrust::make_tuple(i, fields[Is][i]...);
+  }
+};
+
 template <typename FlagsIteratorT, size_t... Is>
 void flagged_compact_impl(int64_t num_items, FlagsIteratorT d_flags,
                           int64_t const *const *d_inputs,
@@ -89,20 +99,23 @@ void flagged_compact_impl(int64_t num_items, FlagsIteratorT d_flags,
                           cudaStream_t const &stream,
                           std::index_sequence<Is...>) {
 
-  auto in_zip = thrust::make_zip_iterator(thrust::make_tuple(
-      thrust::counting_iterator<int64_t>(0), d_inputs[Is]...));
+  // Carry only positions through selection. Load payloads when publishing
+  // selected rows, avoiding a full read of every field for sparse misses.
+  auto positions = thrust::counting_iterator<int64_t>(0);
   auto out_zip = thrust::make_zip_iterator(
       thrust::make_tuple(d_out_indices, d_outputs[Is]...));
+  auto selected = thrust::make_transform_output_iterator(
+      out_zip, GatherSelectedFields<Is...>{{d_inputs[Is]...}});
 
   void *d_temp = nullptr;
   size_t temp_bytes = 0;
-  cub::DeviceSelect::Flagged(d_temp, temp_bytes, in_zip, d_flags, out_zip,
+  cub::DeviceSelect::Flagged(d_temp, temp_bytes, positions, d_flags, selected,
                              d_num_selected, num_items, stream);
   auto temp_storage = at::empty(
       {static_cast<int64_t>(temp_bytes)},
       at::TensorOptions().dtype(at::kByte).device(device));
   d_temp = temp_storage.data_ptr();
-  cub::DeviceSelect::Flagged(d_temp, temp_bytes, in_zip, d_flags, out_zip,
+  cub::DeviceSelect::Flagged(d_temp, temp_bytes, positions, d_flags, selected,
                              d_num_selected, num_items, stream);
 }
 
