@@ -128,7 +128,8 @@ static void table_lookup_with_overflow_single_score(
     at::Tensor ovf_storage, int64_t ovf_bucket_capacity,
     at::Tensor ovf_output_offsets, int64_t num_scores,
     int64_t const *global_caps_ptr, int64_t num_total,
-    int64_t const *num_valid_ptr, CacheLookupRows cache = {}) {
+    int64_t const *num_valid_ptr, CacheLookupRows cache = {},
+    const JointBackingLookup *joint = nullptr) {
 
   auto key_type = get_data_type(keys);
 
@@ -179,6 +180,25 @@ static void table_lookup_with_overflow_single_score(
     auto ovf_table = Table(reinterpret_cast<uint8_t *>(ovf_storage.data_ptr()),
                            ovf_num_buckets, ovf_bucket_capacity, num_scores);
 
+    if constexpr (CachePrefetch) {
+      if (joint) {
+        const auto &[storage, offsets, width, rows, words, global] = joint->map;
+        const auto &[pointers, emb_dims, value_dims, max_emb, max_value, dtype] = joint->layout;
+        const int64_t bucket_bytes = width * (sizeof(KeyType) + sizeof(DigestType) + words * sizeof(ScoreType));
+        Table backing(storage.data_ptr<uint8_t>(), storage.numel() / bucket_bytes, width,
+                      words, global_capacities_ptr(global, offsets));
+        BackingValueLookup values{
+            rows ? rows->data_ptr<int64_t>() : nullptr, pointers.data_ptr<int64_t>(),
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            max_emb, max_value, static_cast<int64_t>(c10::elementSize(dtype))};
+        const int64_t tiles = (num_total + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        lookup_cache_and_backing_rows<<<tiles * 9, BLOCK_SIZE, 0, stream>>>(
+            table, table_bucket_offsets_ptr, ovf_table, ovf_output_offsets_ptr,
+            backing, offsets.data_ptr<int64_t>(), keys_ptr, num_total, cache,
+            founds_ptr, indices_ptr, values, joint->addresses.data_ptr<int64_t>());
+        return;
+      }
+    }
     DISPATCH_SCORE_POLICY(policy_type, PolicyTypeV, [&] {
       const auto launch = [&](auto lanes) {
         constexpr int group = decltype(lanes)::value;
@@ -261,6 +281,19 @@ lookup_in_cache(at::Tensor keys, at::Tensor key_table_offsets,
                 std::optional<at::Tensor> table_global_capacities,
                 const std::optional<at::Tensor> &num_valid,
                 std::optional<int64_t> host_num_valid) {
+  return lookup_cache_rows(keys, key_table_offsets,
+      {table_storage, table_bucket_offsets, bucket_capacity, counter, ovf_storage,
+       ovf_bucket_capacity, ovf_output_offsets, num_scores, table_global_capacities},
+      {score_input, policy_type}, num_valid, host_num_valid, nullptr);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> lookup_cache_rows(
+    at::Tensor keys, at::Tensor key_table_offsets, const CacheLookupMap &map,
+    const CacheScoreArg &score, const CacheOptionalTensor &num_valid,
+    std::optional<int64_t> host_num_valid, const JointBackingLookup *joint) {
+  const auto &[table_storage, table_bucket_offsets, bucket_capacity, counter, ovf_storage,
+               ovf_bucket_capacity, ovf_output_offsets, num_scores, table_global_capacities] = map;
+  const auto &[score_input, policy_type] = score;
   TORCH_CHECK(keys.is_cuda(), "lookup_in_cache expects CUDA keys");
   const c10::cuda::CUDAGuard guard(keys.device());
   auto check_vector = [&](const at::Tensor &t, const char *name,
@@ -339,7 +372,7 @@ lookup_in_cache(at::Tensor keys, at::Tensor key_table_offsets,
         table_storage, table_bucket_offsets, bucket_capacity, keys, {},
         score_input, policy_type, {}, miss, slots, ovf_storage,
         ovf_bucket_capacity, ovf_output_offsets, num_scores, global_caps,
-        host_n, device_n, cache);
+        host_n, device_n, cache, joint);
   }
   return {miss, slots, table_ids};
 }

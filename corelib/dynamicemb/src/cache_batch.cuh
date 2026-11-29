@@ -50,6 +50,17 @@ struct BackingValueAddresses {
   at::Tensor backing;
   CacheOptionalTensor layout_tags, sources;
 };
+struct JointBackingLookup {
+  const BackingLookupMap &map;
+  const CacheValueLayout &layout;
+  at::Tensor addresses;
+};
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> lookup_cache_rows(
+    at::Tensor keys, at::Tensor key_offsets, const CacheLookupMap &map,
+    const CacheScoreArg &score, const CacheOptionalTensor &num_valid,
+    std::optional<int64_t> host_num_valid, const JointBackingLookup *backing);
+
 BackingValueAddresses lookup_backing_values(
     const BackingLookupMap &map, const CacheValueLayout &values, at::Tensor keys,
     at::Tensor tids, const CacheScoreArg &score, const CacheOptionalTensor &num_valid = {},

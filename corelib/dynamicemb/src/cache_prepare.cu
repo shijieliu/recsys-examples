@@ -340,14 +340,21 @@ PrepareResult prepare_cache_lookup(
   auto values = at::empty({keys.numel(), max_value}, keys.options().dtype(dtype));
   auto missing = at::empty({keys.numel()}, keys.options().dtype(at::kBool));
   auto num_unique = key_offsets.narrow(0, tables, 1);
-  auto [cache_miss, slots, tids] = lookup_in_cache(
-      keys, key_offsets, main, buckets, bucket_capacity, pins, overflow,
-      overflow_capacity, overflow_offsets, std::get<0>(cache_score),
-      std::get<1>(cache_score), score_words, global_caps, {}, {});
+  std::optional<JointBackingLookup> joint;
+  if (deferred_sources && !vdims && bucket_capacity == 1024 && overflow_capacity == 3072 &&
+      back_capacity == 128 && keys.numel() >= 4096 &&
+      std::get<1>(cache_score) == ScorePolicyType::GlobalTimer &&
+      policy == ScorePolicyType::GlobalTimer &&
+      !back_table.is_alias_of(main) && !back_table.is_alias_of(overflow)) {
+    joint.emplace(JointBackingLookup{backing, layout, at::empty_like(keys, keys.options().dtype(at::kLong))});
+  }
+  auto [cache_miss, slots, tids] = lookup_cache_rows(
+      keys, key_offsets, cache, cache_score, {}, {}, joint ? &*joint : nullptr);
   try {
-    // Scores live in storage even when the newest value is in cache.
-    auto addresses = lookup_backing_values(backing, layout, keys, tids, backing_score,
-                                           num_unique, cache_miss);
+    // Backing scores are touched for all resident keys, including cache hits.
+    auto addresses = joint ? BackingValueAddresses{joint->addresses, {}, {}}
+                           : lookup_backing_values(backing, layout, keys, tids, backing_score,
+                                                   num_unique, cache_miss);
     auto [count, positions, fields] = flagged_compact(
         cache_miss, {keys, tids, weights, scores, addresses.backing, addresses.layout_tags},
         num_unique, false, {});

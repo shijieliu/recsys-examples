@@ -276,8 +276,9 @@ struct BackingValueLookup {
 
 template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
           bool EnableOverflow = false, bool CachePrefetch = false,
-          bool BackingRows = false>
-__global__ void table_lookup_kernel(
+          bool BackingRows = false, bool SegmentedBacking = false>
+__device__ __forceinline__ void lookup_table_rows(
+    int64_t block, int64_t blocks,
     Table table, int64_t const *__restrict__ table_bucket_offsets,
     int64_t batch, typename Table::KeyType const *__restrict__ input_keys,
     int64_t const *__restrict__ table_ids, bool *__restrict__ flags,
@@ -295,14 +296,14 @@ __global__ void table_lookup_kernel(
   constexpr bool cooperative = CachePrefetch && ProbingGroupSize > 1;
   constexpr int group = cooperative ? ProbingGroupSize : 1;
   const bool leader = threadIdx.x % group == 0;
-  auto tid = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / group;
+  auto tid = (block * blockDim.x + threadIdx.x) / group;
   int64_t n = counted_limit(num_valid, batch);
-  if constexpr (CachePrefetch) {
+  if constexpr (CachePrefetch || SegmentedBacking) {
     // The unique buffer can have padding even without a device count.
     n = counted_limit(cache.key_offsets + cache.num_tables, n);
   }
 
-  for (int64_t i = tid; i < n; i += int64_t(gridDim.x) * blockDim.x / group) {
+  for (int64_t i = tid; i < n; i += blocks * blockDim.x / group) {
 
     KeyType key = input_keys[i];
     ScoreType score = ScorePolicy<PolicyType>::get(score_input, i);
@@ -312,15 +313,17 @@ __global__ void table_lookup_kernel(
     int64_t bkt_begin = 0;
     int64_t table_cap = 0;
     int64_t t_id = 0;
-    if constexpr (CachePrefetch) {
+    if constexpr (CachePrefetch || SegmentedBacking) {
       if (cache.num_tables > 1) {
         t_id = binary_search_upper_bound(cache.key_offsets, cache.num_tables, i);
       }
-      if (leader) cache.table_ids[i] = t_id;
+      if constexpr (CachePrefetch) {
+        if (leader) cache.table_ids[i] = t_id;
+      }
     }
     if (Bucket::is_valid(key)) {
       hashcode = Table::hash(key);
-      if constexpr (!CachePrefetch)
+      if constexpr (!CachePrefetch && !SegmentedBacking)
         t_id = table_ids[i];
       table.home_bucket(table_bucket_offsets, t_id, hashcode, &bucket_id,
                         &bkt_begin, &table_cap);
@@ -332,7 +335,7 @@ __global__ void table_lookup_kernel(
       if (leader) {
         if constexpr (!BackingRows) flags[i] = CachePrefetch;
         if constexpr (BackingRows)
-          indices[i] = values.address(i, table_ids[i], -1, -1);
+          indices[i] = values.address(i, SegmentedBacking ? t_id : table_ids[i], -1, -1);
         else
           indices[i] = -1;
       }
@@ -446,6 +449,49 @@ __global__ void table_lookup_kernel(
       flags[i] = CachePrefetch ? !found : found;
     }
     indices[i] = index;
+  }
+}
+
+template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
+          bool EnableOverflow = false, bool CachePrefetch = false,
+          bool BackingRows = false>
+__global__ void table_lookup_kernel(
+    Table table, int64_t const *__restrict__ table_bucket_offsets,
+    int64_t batch, typename Table::KeyType const *__restrict__ input_keys,
+    int64_t const *__restrict__ table_ids, bool *__restrict__ flags,
+    IndexType *__restrict__ indices, ScoreType *__restrict__ score_input,
+    int64_t *__restrict__ score_output, Table ovf_table,
+    int64_t const *__restrict__ ovf_output_offsets,
+    int64_t const *__restrict__ num_valid, CacheLookupRows cache = {},
+    BackingValueLookup values = {}) {
+  lookup_table_rows<Table, ProbingGroupSize, PolicyType, EnableOverflow, CachePrefetch, BackingRows>(
+      blockIdx.x, gridDim.x, table, table_bucket_offsets, batch, input_keys, table_ids,
+      flags, indices, score_input, score_output, ovf_table, ovf_output_offsets,
+      num_valid, cache, values);
+}
+
+template <typename Table>
+__global__ void lookup_cache_and_backing_rows(
+    Table main, const int64_t *main_offsets, Table overflow, const int64_t *overflow_offsets,
+    Table backing, const int64_t *backing_offsets, const typename Table::KeyType *keys,
+    int64_t batch, CacheLookupRows cache, bool *misses, IndexType *slots,
+    BackingValueLookup values, IndexType *addresses) {
+  // Each nine-block group covers 256 keys. Eight blocks probe the cache with
+  // subwarps, while one probes the backing map with a thread per key. Each
+  // map owns its scores, and only the subsequent compaction needs both results.
+  constexpr int group = 8;
+  constexpr auto policy = ScorePolicyType::GlobalTimer;
+  const int64_t tile = blockIdx.x / (group + 1);
+  const int64_t tiles = gridDim.x / (group + 1);
+  const int role = blockIdx.x % (group + 1);
+  if (role == group) {
+    lookup_table_rows<Table, 1, policy, false, false, true, true>(
+        tile, tiles, backing, backing_offsets, batch, keys, nullptr, nullptr, addresses,
+        nullptr, nullptr, Table{}, nullptr, nullptr, cache, values);
+  } else {
+    lookup_table_rows<Table, group, policy, true, true>(
+        tile * group + role, tiles * group, main, main_offsets, batch, keys, nullptr,
+        misses, slots, nullptr, nullptr, overflow, overflow_offsets, nullptr, cache);
   }
 }
 
