@@ -257,6 +257,61 @@ def test_dense_copy_retains_rng_sequence(mode, params, row_bytes, defer):
     assert torch.equal(before, state) and torch.equal(before, uniform_state)
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_joint_timestamped_cache_probe(mixed):
+    live = 4101
+    keys = torch.arange(1, live + 8, device="cuda", dtype=torch.long)
+    ids = (keys > 2049).long() * 2
+    cache = get_scored_table([4096, 1024, 4096], bucket_capacity=1024, enable_overflow=True)
+    backing = get_scored_table([4096, 128, 4096], bucket_capacity=128, use_rows=True)
+    score = ScoreArg("timestamp", None, ScorePolicy.CONST)
+    cache_hits = keys % 3 == 0
+    back_hits = (keys % 7 != 0) | cache_hits if mixed else torch.ones_like(keys, dtype=torch.bool)
+    cache.insert(keys[cache_hits], ids[cache_hits], score)
+    physical = backing.insert(keys[back_hits], ids[back_hits], score)
+    values = [torch.empty((4096, 128), device="cuda") for _ in range(3)]
+    for table in (0, 2):
+        owned = ids[back_hits] == table
+        values[table][physical[owned]] = keys[back_hits][owned, None].float()
+    maps = _maps(cache, backing)
+    initial = [a.clone() for a in (cache.table_storage_, backing.table_storage_, cache._ref_counter)]
+    layout = (_ids([v.data_ptr() for v in values]), None, None, 128, 128, torch.float32)
+    clock = (None, ScorePolicy.GLOBAL_TIMER)
+    def run(sources):
+        return prepare_cache_lookup(
+            keys, _ids([0, 2049, 2049, live]), *maps, layout, clock, clock,
+            ("constant", [2.5], None, None, 0.0, False, False), deferred_sources=sources)
+    ref = run(None)
+    def stamped(table):
+        # CONST insertion left timestamp words zero. Compare which resident
+        # keys had a timestamp updated; the two calls read different clocks.
+        return table.lookup(keys, ids, score)[0].ne(0)
+    stamps = [stamped(t) for t in (cache, backing)]
+    pins = cache._ref_counter.clone()
+    for tensor, saved in zip((cache.table_storage_, backing.table_storage_, cache._ref_counter), initial):
+        tensor.copy_(saved)
+    sources = _ids([])
+    actual = run(sources)
+    bound = int(ref[3])
+    assert int(actual[3]) == bound and int(actual[6][2]) == int(ref[6][2])
+    for expected, result in zip(ref[:3], actual[:3]):
+        assert torch.equal(expected[:live], result[:live])
+    for j in (0, 1, 5):
+        assert torch.equal(ref[5][j][:bound], actual[5][j][:bound])
+    assert torch.equal(ref[4][:bound], actual[4][:bound])
+    assert torch.equal(cache._ref_counter, pins)
+    for t, expected in zip((cache, backing), stamps):
+        assert torch.equal(stamped(t), expected)
+    if mixed:
+        assert torch.equal(actual[5][2][:bound], ref[5][2][:bound])
+    else:
+        rows = torch.empty_like(keys)
+        rows[back_hits] = physical
+        bases = layout[0][ids]
+        positions = actual[4][:bound]
+        assert torch.equal(sources[:bound], (bases + rows * 512)[positions])
+
+
 @pytest.mark.parametrize("width", [128, 384])
 @pytest.mark.parametrize("reserve,has_victims", [(False, True), (True, False), (True, True)])
 def test_deferred_cache_exchange(width, reserve, has_victims):
