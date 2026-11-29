@@ -390,11 +390,12 @@ def test_mapped_eval_converts_host_values_for_mixed_dtype_hybrid():
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("group_host_rows", [False, True])
 @pytest.mark.parametrize("width,dtype,offset", [
-    (128, torch.float32, 0), (13, torch.float16, 1), (31, torch.bfloat16, 1),
+    (128, torch.float32, 0), (256, torch.float16, 0), (13, torch.float16, 1), (31, torch.bfloat16, 1),
     (37, torch.float8_e4m3fn, 1), (512, torch.float8_e4m3fn, 1),
 ])
-def test_grouped_mapped_eval_reuses_hot_row_without_writing_optimizer_words(width, dtype, offset):
+def test_direct_hbm_and_grouped_mapped_eval_preserve_embedding_words(width, dtype, offset, group_host_rows):
 
     dev = torch.device("cuda")
     keys = torch.tensor([17, 29, 77, 17, 29, -1], device=dev)
@@ -421,6 +422,9 @@ def test_grouped_mapped_eval_reuses_hot_row_without_writing_optimizer_words(widt
                    + torch.arange(1, 7, dtype=torch.float32)[:, None] * 32).to(dtype)
     for item, row in zip(selected, rows.tolist()):
         buffers[tids[item].item()][row, offset:offset + width].copy_(source_rows[item])
+    # Compare direct HBM and grouped mapped reads against the same exact payload.
+    if not group_host_rows:
+        buffers = [buf.to(dev) for buf in buffers]
     ptrs = torch.tensor([buf[:, offset:].data_ptr() for buf in buffers], device=dev)
     layout = ptrs, None, None, width, stride, dtype
     mapping = (table.table_storage_, table.table_bucket_offsets_, 128, table.rows_,
@@ -428,7 +432,7 @@ def test_grouped_mapped_eval_reuses_hot_row_without_writing_optimizer_words(widt
     defaults = torch.tensor([-31, -55], dtype=torch.float32, device=dev)[:, None].expand(2, width).to(dtype).contiguous()
     result, missing, hits = lookup_embedding_rows(
         queries, None, (mapping, layout), None, None, torch.tensor([live + 4], device=dev),
-        n - 1, False, defaults, ranges, group_host_rows=True,
+        n - 1, False, defaults, ranges, group_host_rows=group_host_rows,
     )
     assert missing is None and hits is None
     expected = source_rows.to(dev).view(torch.uint8)
@@ -438,7 +442,7 @@ def test_grouped_mapped_eval_reuses_hot_row_without_writing_optimizer_words(widt
     assert torch.equal(result[:live].view(torch.uint8), expected[inputs])
     empty, _, _ = lookup_embedding_rows(
         queries, None, (mapping, layout), None, None, torch.tensor([0], device=dev),
-        None, False, defaults, ranges, group_host_rows=True,
+        None, False, defaults, ranges, group_host_rows=group_host_rows,
     )
     assert empty.shape == result.shape
 

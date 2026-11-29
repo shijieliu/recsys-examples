@@ -208,6 +208,29 @@ __global__ void lookup_hbm_embedding_rows_kernel(
     const auto width = __shfl_sync(0xffffffff, static_cast<long long>(bytes), j);
     if (addr) {
       auto *dst = output + (base + j) * tier.emb_dim * word_bytes;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      // Publish each 512-byte result using aligned vectors.
+      // Give streamed output lower L2 retention priority than reusable table rows.
+      if (width == 512 && !((addr | reinterpret_cast<uintptr_t>(dst)) & 15)) {
+        const auto *from = reinterpret_cast<const uint4 *>(addr) + lane % kEvalLanes;
+        auto *to = reinterpret_cast<uint4 *>(dst) + lane % kEvalLanes;
+        constexpr int vectors_per_lane = 512 / (kEvalLanes * sizeof(uint4));
+        static_assert(512 % (kEvalLanes * sizeof(uint4)) == 0);
+        uint4 vectors[vectors_per_lane];
+#pragma unroll
+        for (int i = 0; i < vectors_per_lane; ++i) vectors[i] = from[i * kEvalLanes];
+        uint64_t hint;
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(hint));
+#pragma unroll
+        for (int i = 0; i < vectors_per_lane; ++i) {
+          const auto v = vectors[i];
+          asm volatile("st.global.L2::cache_hint.v4.b32 [%0], {%1,%2,%3,%4}, %5;"
+                       :: "l"(to + i * kEvalLanes), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w),
+                          "l"(hint) : "memory");
+        }
+        continue;
+      }
+#endif
       copy_cache_region(reinterpret_cast<const uint8_t *>(addr), dst, width,
                         lane % kEvalLanes, kEvalLanes);
     }
