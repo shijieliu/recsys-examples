@@ -403,7 +403,7 @@ def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_w
 
     cache_map, backing_map = _maps(cache, backing)
     deferred = _ids([])
-    _, slots, _, count, pos, staged, new = prepare_cache_lookup(
+    misses, slots, tids, count, pos, staged, new = prepare_cache_lookup(
         incoming, _ids([0, n]), cache_map, backing_map, layout(backing_rows), const, const,
         ("constant", [13.25], None, None, 0.0, False, False), deferred_sources=deferred)
     mutation = (cache.bucket_sizes, cache.overflow_bucket_sizes, cache.score_fn_key_,
@@ -423,11 +423,17 @@ def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_w
     caller = torch.cuda.Stream()
     caller.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(caller):
+        sequence = None
+        if width == 128:
+            # Repeat each live occurrence in reverse order, then poison the suffix.
+            reverse = torch.arange(live - 1, -1, -1, device=device).repeat(2)
+            reverse = torch.cat((reverse, _ids([-1, n + 1])))
+            sequence = (reverse, _ids([2 * live]), tids, misses)
         result = exchange_cache_storage(
             cache_map, backing_map, layout(cached), layout(backing_rows), mutation,
             (None, ScorePolicy.GLOBAL_TIMER), const, (staged[0], staged[1], None, pos, count),
             (new[0], new[1], new[3], new_count), staged[2], slots, False, False,
-            deferred_sources=deferred, backing_on_host=True)
+            deferred_sources=deferred, backing_on_host=True, sequence=sequence)
     torch.cuda.current_stream().wait_stream(caller)
     assert int(new[2]) == missing
     if missing:
@@ -436,6 +442,11 @@ def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_w
         assert bool(found.all())
         assert torch.equal(backing_rows.to(device)[row], truth[-missing:])
     assert result[:3] == (live, n - empty, 0)
+    if width == 128 and not missing and n - empty >= 32768:
+        assert result[4] is not None
+        assert torch.equal(result[4][:2 * live], truth[n:][sequence[0][:2 * live]])
+    else:
+        assert result[4] is None
     if bounded:
         assert (staged[2][live:] == -4321).all()
     slots = slots[:live]
@@ -484,7 +495,7 @@ def test_unaligned_dense_cache_moves_raw_words(dtype):
     stage_raw.copy_(staged[2].view(torch.uint8))
     mutation = (cache.bucket_sizes, cache.overflow_bucket_sizes, cache.score_fn_key_,
                 backing.bucket_sizes, backing.row_counters_, backing.row_limits_, backing.score_fn_key_)
-    attempted, evicted, refused, _ = exchange_cache_storage(
+    attempted, evicted, refused, _, _ = exchange_cache_storage(
         cache_map, backing_map, cache_values, backing_values, mutation,
         (None, ScorePolicy.GLOBAL_TIMER), const, (staged[0], staged[1], None, positions, count),
         (new[0], new[1], new[3], new[2]), stage_values, slots, False, False)

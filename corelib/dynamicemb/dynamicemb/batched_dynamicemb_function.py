@@ -477,13 +477,14 @@ def _prefetch_cache_path(
     key_scores: Optional[torch.Tensor] = None,
     *,
     gated: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+    sequence: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]], Optional[torch.Tensor]]:
     """Stage cache misses, apply admission, and exchange rows with backing storage."""
     with torch.cuda.nvtx.range("_prefetch_cache_path"):
         device = unique_keys.device
         if unique_keys.numel() == 0:
             empty = torch.empty(0, dtype=torch.int64, device=device)
-            return empty, empty, None
+            return empty, empty, None, None
 
         cache._check_placement()
         state, backing = cache._state, storage._state
@@ -579,7 +580,7 @@ def _prefetch_cache_path(
                 backing, unique_keys.numel(), device, scores
             )
             with torch.cuda.nvtx.range("op:exchange_cache_storage"):
-                attempted, evicted, refused, spills = exchange_cache_storage(
+                attempted, evicted, refused, spills, sequence_output = exchange_cache_storage(
                     cache_map,
                     backing_map,
                     _cache_value_layout(state),
@@ -596,6 +597,7 @@ def _prefetch_cache_path(
                     deterministic=deterministic,
                     backing_on_host=not backing.tables[0].is_device_buffer(),
                     deferred_sources=deferred_sources,
+                    sequence=(*sequence, tids, miss_mask) if sequence is not None else None,
                 )
             try:
                 # An external store can be user-defined Python. Deliver backing
@@ -630,7 +632,7 @@ def _prefetch_cache_path(
                 cache._placement_failed = True
             cache.decrement_counter(slots, tids, num_valid=num_unique)
             raise
-        return tids, slots, non_admitted
+        return tids, slots, non_admitted, sequence_output
 
 
 def _prefetch_hbm_direct_path(
@@ -873,6 +875,7 @@ def dynamicemb_prefetch(
     external_storage: Optional[Storage] = None,
     scores: Optional[torch.Tensor] = None,
     table_gate: Optional[Callable[[], ContextManager]] = None,
+    gather_cache_hits: bool = False,
 ) -> PrefetchState:
     """Unified prefetch for all storage types (cache, HBM-direct, generic).
 
@@ -951,6 +954,7 @@ def dynamicemb_prefetch(
 
         slot_indices = None
         non_admitted = None
+        sequence_output = None
         value_row_indices = None
         key_map_generation = 0
         if caching:
@@ -965,7 +969,7 @@ def dynamicemb_prefetch(
                 storage.expand_if_need(host_unique_per_table)
 
             if storage_mode == StorageMode.CACHE:
-                unique_table_ids, slot_indices, non_admitted = _prefetch_cache_path(
+                unique_table_ids, slot_indices, non_admitted, sequence_output = _prefetch_cache_path(
                     cache,
                     storage,
                     unique_keys,
@@ -977,6 +981,7 @@ def dynamicemb_prefetch(
                     external_storage,
                     key_scores=unique_scores,
                     gated=isinstance(table_gate, TableAccessGate),
+                    sequence=(reverse_indices, indices_table_range[-1:].long()) if gather_cache_hits else None,
                 )
                 # The cache addresses its own value buffer by cache slot: a cache is
                 # never NO_EVICTION (it enables overflow, which NO_EVICTION rejects
@@ -1017,6 +1022,7 @@ def dynamicemb_prefetch(
             key_map_generation=key_map_generation,
             num_unique=num_unique,
             num_input=indices_table_range[-1:].long(),
+            sequence_output=sequence_output,
         )
 
 

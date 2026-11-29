@@ -1328,9 +1328,25 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
 
         immediate = not self._prefetch_states
         if immediate:
-            self.prefetch(
-                indices, offsets, frequency_counters=frequency_counters, scores=scores
-            )
+            prefetch = self.prefetch
+            if (
+                getattr(prefetch, "__func__", None) is BatchedDynamicEmbeddingTablesV2._default_prefetch
+                and self._storage_layout == StorageLayout.CACHING
+                and self._optimizer_type == EmbOptimType.SGD
+                and self.output_alloc is None
+                and not layout.is_pooling
+                and layout.common_D == 128
+                and self.output_dtype == self._cache._state.emb_dtype == torch.float32
+                and self._cache._state.uniform_value_shape
+                and self._cache._state.value_dim == 128
+                and self._admitter is None
+                and indices.numel() >= 32768
+            ):
+                # Only a direct call to base prefetch can snapshot current weights.
+                # A prefetch override or a queued batch can update them before forward.
+                self._prefetch(indices, offsets, None, frequency_counters, scores, True)
+            else:
+                prefetch(indices, offsets, frequency_counters=frequency_counters, scores=scores)
         prefetch_state = self._prefetch_states.popleft()
         try:
             if (
@@ -1436,6 +1452,14 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         frequency_counters: Optional[Tensor] = None,
         scores: Optional[Tensor] = None,
     ) -> None:
+        self._prefetch(indices, offsets, forward_stream, frequency_counters, scores, False)
+
+    _default_prefetch = prefetch
+
+    def _prefetch(
+        self, indices: Tensor, offsets: Tensor, forward_stream: Optional[torch.cuda.Stream],
+        frequency_counters: Optional[Tensor], scores: Optional[Tensor], gather_cache_hits: bool,
+    ) -> None:
         self._check_scores(scores, indices)
         if not self.training:
             return
@@ -1481,6 +1505,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 external_storage=self._external_storage,
                 scores=scores,
                 table_gate=self._table_gate,
+                gather_cache_hits=gather_cache_hits,
             )
         )
         self._update_score()

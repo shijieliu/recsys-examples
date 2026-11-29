@@ -21,7 +21,7 @@ using BackingCandidates = std::tuple<Tensor, Tensor, Tensor, Tensor>;
 // Keys, table IDs, optional padded values, live count and optional value rows.
 using SpillBatch = std::tuple<Tensor, Tensor, Opt, Tensor, Opt>;
 using ExchangeResult =
-    std::tuple<int64_t, int64_t, int64_t, std::vector<SpillBatch>>;
+    std::tuple<int64_t, int64_t, int64_t, std::vector<SpillBatch>, Opt>;
 
 struct CachePlacementError : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -428,19 +428,60 @@ Tensor group_exchange_rows(const Tensor &incoming, int64_t n, const Tensor &targ
   return sorted;
 }
 
+// Original occurrence -> unique row, live input count, table IDs, and the
+// original cache-miss mask. The result owns its storage independently of cache.
+using Sequence = std::optional<std::tuple<Tensor, Tensor, Tensor, Tensor>>;
+struct CacheSequence {
+  const int64_t *reverse, *count, *slots, *tids, *ptrs;
+  const bool *misses;
+  float *out;
+  int64_t capacity, unique_capacity, num_tables;
+};
+
+template <bool Misses>
+__device__ void copy_sequence_rows(CacheSequence s, int block, int blocks) {
+  constexpr int lanes = 8;
+  const int groups = blockDim.x / lanes;
+  const auto live = counted_limit(s.count, s.capacity);
+  for (int64_t i = int64_t(block) * groups + threadIdx.x / lanes;
+       i < live; i += int64_t(blocks) * groups) {
+    const int64_t entry = s.reverse[i];
+    CUDA_KERNEL_ASSERT(entry >= 0 && entry < s.unique_capacity);
+    if (s.misses[entry] != Misses) continue;
+    const int64_t tid = s.tids[entry], row = s.slots[entry];
+    if (row < 0) continue;
+    CUDA_KERNEL_ASSERT(tid >= 0 && tid < s.num_tables);
+    constexpr int bytes = 128 * sizeof(float);
+    const auto *src = reinterpret_cast<const uint8_t *>(s.ptrs[tid]) + row * bytes;
+    auto *dst = reinterpret_cast<uint8_t *>(s.out) + i * bytes;
+    copy_cache_region(src, dst, bytes, threadIdx.x % lanes, lanes);
+  }
+}
+
+__global__ void finish_cache_sequence(CacheSequence sequence) {
+  copy_sequence_rows<true>(sequence, blockIdx.x, gridDim.x);
+}
+
 // Nearby reads and dirty writes travel in the same worklist. A warp holds
 // four rows in flight and each lane copies one vector per 512-byte stripe.
-template <int RowVectors>
+template <int RowVectors, bool GatherHits = false>
 __global__ void exchange_ordered_rows(
     const int64_t *incoming, const int64_t *order, uint4 *staged, int64_t n,
-    const int64_t *dirty_sources, const int64_t *dirty_targets, int64_t victims) {
+    const int64_t *dirty_sources, const int64_t *dirty_targets, int64_t victims,
+    int exchange_blocks, CacheSequence sequence = {}) {
+  if constexpr (GatherHits) {
+    if (blockIdx.x >= exchange_blocks) {
+      copy_sequence_rows<false>(sequence, blockIdx.x - exchange_blocks, gridDim.x - exchange_blocks);
+      return;
+    }
+  }
   constexpr int rows_per_warp = 4, warps = kThreads / 32;
   constexpr int rows_per_tile = rows_per_warp * warps;
   constexpr int stripes = RowVectors / 32;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int64_t limit = n + victims;
   for (int64_t base = int64_t(blockIdx.x) * rows_per_tile; base < limit;
-       base += int64_t(gridDim.x) * rows_per_tile) {
+       base += int64_t(exchange_blocks) * rows_per_tile) {
     const uint4 *src[rows_per_warp];
     uint4 *dst[rows_per_warp], payload[rows_per_warp][stripes];
 #pragma unroll
@@ -505,7 +546,7 @@ ExchangeResult exchange_cache_storage(
     const MutationLayout &mutation_layout, const CacheScoreArg &cache_score,
     const CacheScoreArg &backing_score, const CacheCandidates &candidates,
     const BackingCandidates &new_backing, Tensor values, Tensor slot_indices,
-    bool spill, bool retain, bool deterministic, Opt deferred_sources, bool backing_on_host) {
+    bool spill, bool retain, bool deterministic, Opt deferred_sources, bool backing_on_host, Sequence sequence) {
   const auto &[cache_storage, cache_offsets, cache_cap, pins, overflow, ovf_cap,
                ovf_offsets, cache_words, cache_global] = cache_map;
   const auto &[back_storage, back_offsets, back_cap, rows, back_words, back_global] = backing_map;
@@ -548,6 +589,21 @@ ExchangeResult exchange_cache_storage(
                     t.scalar_type() == type && t.numel() == size,
                 "incorrect cache exchange tensor device, dtype or shape");
   };
+  CacheSequence seq{};
+  Opt sequence_output;
+  if (sequence) {
+    const auto &[reverse, count, tids, misses] = *sequence;
+    check(reverse, at::kLong, reverse.numel());
+    check(tids, at::kLong, slot_indices.numel());
+    check(misses, at::kBool, slot_indices.numel());
+    const auto *live = counted_num_valid_ptr(count, values.device());
+    TORCH_CHECK(std::get<5>(cache_values) == at::kFloat && std::get<3>(cache_values) == 128 &&
+                std::get<4>(cache_values) == 128 && !std::get<1>(cache_values) &&
+                !std::get<2>(cache_values), "sequence output requires uniform FP32 D128 cache rows");
+    seq = {reverse.data_ptr<int64_t>(), live, unique_slots, tids.data_ptr<int64_t>(),
+           std::get<0>(cache_values).data_ptr<int64_t>(), misses.data_ptr<bool>(),
+           nullptr, reverse.numel(), slot_indices.numel(), num_tables};
+  }
   const auto same_keys = c_keys.scalar_type();
   TORCH_CHECK(same_keys == at::kLong || same_keys == at::kUInt64,
               "cache exchange requires 64-bit keys");
@@ -662,7 +718,7 @@ ExchangeResult exchange_cache_storage(
     TORCH_CHECK(attempted >= 0 && attempted <= n && refused >= 0 &&
                     refused <= evicted && evicted <= attempted, "invalid cache placement report");
     if (attempted == 0) {
-      return {0, 0, 0, {}};
+      return {0, 0, 0, {}, std::nullopt};
     }
 
     const auto backing_limit = std::min(attempted, b_keys.numel());
@@ -752,10 +808,33 @@ ExchangeResult exchange_cache_storage(
           // Limit the number of sparse host regions in flight. Three-stripe
           // Adam rows benefit from twice as many blocks as single-stripe SGD rows.
           const int grid = std::max(1, sms / (width == 32 ? 4 : 2));
-          exchange_ordered_rows<width><<<grid, kThreads, 0, stream>>>(
-              incoming.data_ptr<int64_t>(), order.data_ptr<int64_t>(),
-              static_cast<uint4 *>(values.data_ptr()) + prefix * width, remaining, sources.data_ptr<int64_t>(),
-              targets.data_ptr<int64_t>(), victims);
+          const auto launch = [&](auto gather) {
+            constexpr bool enabled = decltype(gather)::value;
+            // Preserve the host worklist's original grid and stride. Additional
+            // CTAs read only cache slots which prepare has already pinned.
+            const int blocks = enabled ? grid + 2 * sms : grid;
+            exchange_ordered_rows<width, enabled><<<blocks, kThreads, 0, stream>>>(
+                incoming.data_ptr<int64_t>(), order.data_ptr<int64_t>(),
+                static_cast<uint4 *>(values.data_ptr()) + prefix * width, remaining,
+                sources.data_ptr<int64_t>(), targets.data_ptr<int64_t>(), victims, grid, seq);
+          };
+          if constexpr (width == 32) {
+            if (sequence && seq.capacity && !retain) {
+              // Optional allocation must not fail placement. The ordinary forward
+              // can allocate after all temporary exchange buffers go out of scope.
+              try {
+                sequence_output = at::empty({seq.capacity, 128}, values.options());
+              } catch (const c10::OutOfMemoryError &) {
+                sequence_output.reset();
+              }
+              if (sequence_output) {
+                seq.out = sequence_output->data_ptr<float>();
+                launch(std::true_type{});
+                return;
+              }
+            }
+          }
+          launch(std::false_type{});
         };
         if (short_rows) exchange_rows(std::integral_constant<int, 32>{});
         else exchange_rows(std::integral_constant<int, 96>{});
@@ -828,7 +907,14 @@ ExchangeResult exchange_cache_storage(
             slot_indices.numel(), attempted, nullptr, shift);
       });
     }
-    return {attempted, evicted, refused, std::move(spills)};
+    if (sequence_output) {
+      // All originally missed slots now hold their new values and pins.
+      constexpr int threads = 256, rows_per_block = threads / 8;
+      const auto blocks = (seq.capacity + rows_per_block - 1) / rows_per_block;
+      finish_cache_sequence<<<blocks, threads, 0, stream>>>(seq);
+      DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {attempted, evicted, refused, std::move(spills), std::move(sequence_output)};
   } catch (const std::exception &e) {
     throw CachePlacementError(e.what());
   }
@@ -841,10 +927,10 @@ void bind_cache_exchange(pybind11::module &m) {
   namespace py = pybind11;
   py::register_exception<CachePlacementError>(m, "CachePlacementError", PyExc_RuntimeError);
   m.def("exchange_cache_storage", &exchange_cache_storage,
-        "Install admitted rows and return cache placement counts and optional storage spills.",
+        "Return cache placement counts, storage spills, and an optional completed sequence output.",
         py::arg("cache_map"), py::arg("backing_map"), py::arg("cache_values"),
         py::arg("backing_values"), py::arg("mutation_layout"), py::arg("cache_score"),
         py::arg("backing_score"), py::arg("cache_candidates"), py::arg("new_backing"),
         py::arg("values"), py::arg("slot_indices"), py::arg("spill"), py::arg("retain"),
-        py::arg("deterministic") = false, py::arg("deferred_sources") = py::none(), py::arg("backing_on_host") = false);
+        py::arg("deterministic") = false, py::arg("deferred_sources") = py::none(), py::arg("backing_on_host") = false, py::arg("sequence") = py::none());
 }

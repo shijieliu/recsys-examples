@@ -446,3 +446,72 @@ def test_cached_timestamp_probe_keeps_pins_across_prefetch_streams(monkeypatch):
         out.backward(torch.zeros_like(out))
         assert int(pins.sum()) == remaining
     assert seen == [(True, True)] * 3
+
+
+def test_cache_sequence_keeps_queued_and_allocated_outputs_late(monkeypatch):
+    model = make_model(cache_rows=32768, dim=128)
+    keys = torch.arange(4096, device="cuda").repeat(12)
+    offsets = keys.new_tensor([0, keys.numel()])
+    native = lookup.exchange_cache_storage
+    requested = []
+
+    def record(*args, **kwargs):
+        requested.append(kwargs.get("sequence") is not None)
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(lookup, "exchange_cache_storage", record)
+    pins = model._cache._state.key_index_map._ref_counter
+    expected = keys.float()[:, None].expand(-1, 128).clone()
+
+    first = model(keys, offsets)
+    second = model(keys.roll(13), offsets)
+    assert torch.equal(first, expected) and torch.equal(second, expected.roll(13, 0))
+    assert first.data_ptr() != second.data_ptr() and int(pins.sum()) == 8192
+    grad = torch.zeros_like(first)
+    grad[:, 0] = 1
+    second.backward(grad)
+    assert int(pins.sum()) == 4096
+    first.backward(grad)
+    assert int(pins.sum()) == 0
+    assert torch.equal(first, expected) and torch.equal(second, expected.roll(13, 0))
+    expected[:, 0] -= 6  # Twelve occurrences, two backward calls, learning rate 0.25.
+
+    main = torch.cuda.current_stream()
+    producer = torch.cuda.Stream()
+    producer.wait_stream(main)
+    with torch.cuda.stream(producer):
+        model.prefetch(keys, offsets, forward_stream=main)
+    main.wait_stream(producer)
+    assert model._prefetch_states[-1].sequence_output is None
+    queued = model(keys, offsets)
+    assert torch.equal(queued, expected)
+    queued.backward(torch.zeros_like(queued))
+
+    permutation = torch.arange(len(keys) - 1, -1, -1, dtype=torch.int32, device="cuda")
+    destination = torch.empty_like(queued)
+    model.output_alloc = lambda *args: (destination, permutation)
+    permuted = model(keys, offsets)
+    assert permuted.data_ptr() == destination.data_ptr()
+    assert torch.equal(permuted, expected.flip(0))
+    permuted.backward(torch.zeros_like(permuted))
+    assert int(pins.sum()) == 0
+    assert requested == [True, True, False, False]
+
+
+def test_cache_sequence_respects_overridden_prefetch(monkeypatch):
+    model = make_model(cache_rows=32768, dim=128)
+    keys = torch.arange(4096, device="cuda").repeat(8)
+    offsets = keys.new_tensor([0, keys.numel()])
+    held = model(keys, offsets)
+    original_prefetch = model.prefetch
+
+    def update_before_forward(indices, offsets, frequency_counters=None, scores=None):
+        original_prefetch(indices, offsets, frequency_counters=frequency_counters, scores=scores)
+        assert model._prefetch_states[-1].sequence_output is None
+        held.backward(torch.ones_like(held))
+
+    monkeypatch.setattr(model, "prefetch", update_before_forward)
+    current = model(keys, offsets)
+    assert torch.equal(current, (keys.float() - 2)[:, None].expand_as(current))
+    current.backward(torch.zeros_like(current))
+    assert not model._cache._state.key_index_map._ref_counter.count_nonzero().item()
