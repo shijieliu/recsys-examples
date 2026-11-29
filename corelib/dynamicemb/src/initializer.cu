@@ -231,6 +231,87 @@ static TableParamPtrs check_table_params(const at::Tensor &buffer,
                         static_cast<const int64_t *>(table_ids.data_ptr())};
 }
 
+// Match the normal initializer's worker count and linear task order. Failed
+// placements still consume their original draws, leaving the next batch's
+// RNG state identical to initialization followed by a row scatter.
+template <bool PerTable>
+__global__ void initialize_placed_normal_rows(
+    const int64_t *ptrs, const int64_t *rows, const int64_t *tids,
+    const int64_t *count, int64_t bound, int64_t dim, int64_t width,
+    int shift, typename NormalEmbeddingGenerator<PerTable>::Args args) {
+  NormalEmbeddingGenerator<PerTable> generator(args);
+  const int64_t tasks = counted_limit(count, bound) * dim;
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < tasks;
+       i += int64_t(gridDim.x) * blockDim.x) {
+    const int64_t index = shift >= 0 ? (i >> shift) : (i / dim);
+    const int64_t col = i - index * dim, row = rows[index];
+    float sample = generator.generate(index);
+    if (row >= 0) {
+      auto *value = reinterpret_cast<float *>(ptrs[tids[index]]) + row * width + col;
+      value[0] = sample;
+      // In Adam, the two moment vectors follow the embedding.
+      if (width != dim) {
+        value[dim] = 0.0f;
+        value[dim * 2] = 0.0f;
+      }
+    }
+  }
+  generator.destroy();
+}
+
+void normal_init_hbm_rows(const at::Tensor &pointers, const at::Tensor &rows,
+                          const at::Tensor &tids, const at::Tensor &count,
+                          int64_t dim, int64_t width,
+                          const std::vector<float> &params,
+                          const std::optional<at::Tensor> &per_table,
+                          const at::Tensor &state) {
+  const auto dev = rows.device();
+  const int64_t n = rows.numel();
+  TORCH_CHECK(rows.is_cuda() && dim > 0 && n <= INT64_MAX / dim &&
+                  (width == dim || (dim <= INT64_MAX / 3 && width == dim * 3)),
+              "expected HBM rows with one embedding and optional Adam moments");
+  auto check_vector = [&](const at::Tensor &t, at::ScalarType type) {
+    TORCH_CHECK(t.device() == dev && t.dim() == 1 && t.is_contiguous() &&
+                t.scalar_type() == type, "invalid HBM initializer vector");
+  };
+  check_vector(rows, at::kLong);
+  check_vector(tids, at::kLong);
+  check_vector(pointers, at::kLong);
+  check_vector(state, at::kByte);
+  const auto *live = counted_num_valid_ptr(count, dev);
+  TORCH_CHECK(tids.numel() == n && pointers.numel() > 0 && params.size() == 2);
+  if (per_table) {
+    TORCH_CHECK(per_table->device() == dev && per_table->scalar_type() == at::kFloat &&
+                per_table->is_contiguous() && per_table->dim() == 2 &&
+                per_table->size(0) == pointers.numel() && per_table->size(1) == 2,
+                "expected [num_tables, 2] normal parameters");
+  }
+  if (!n) return;
+  c10::cuda::CUDAGuard guard(dev);
+  auto stream = at::cuda::getCurrentCUDAStream(dev.index());
+  auto threads = at::cuda::getDeviceProperties(dev.index())->maxThreadsPerBlock;
+  const auto workers = static_cast<int64_t>(state.numel() / sizeof(curandState));
+  auto *rng = reinterpret_cast<curandState *>(state.data_ptr<uint8_t>());
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(rng) % alignof(curandState) == 0 &&
+              state.numel() % sizeof(curandState) == 0 && workers >= threads &&
+              workers % threads == 0, "invalid CURAND state for HBM initializer");
+  const auto blocks = std::min(workers / threads, (n * dim - 1) / threads + 1);
+  const int shift = (dim & (dim - 1)) == 0 ? __builtin_ctzll(dim) : -1;
+  auto launch = [&](auto per, auto args) {
+    initialize_placed_normal_rows<decltype(per)::value><<<blocks, threads, 0, stream>>>(
+        pointers.data_ptr<int64_t>(), rows.data_ptr<int64_t>(), tids.data_ptr<int64_t>(),
+        live, n, dim, width, shift, args);
+  };
+  if (per_table) {
+    using Generator = NormalEmbeddingGenerator<true>;
+    launch(std::true_type{}, Generator::Args{rng, {per_table->data_ptr<float>(), tids.data_ptr<int64_t>()}});
+  } else {
+    using Generator = NormalEmbeddingGenerator<false>;
+    launch(std::false_type{}, Generator::Args{rng, {{params[0], params[1]}}});
+  }
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // Every initializer takes `indices` as optional and a trailing `num_valid`; see
 // initialize_with_generator.
 void normal_init(at::Tensor buffer, const std::optional<at::Tensor> &indices,
@@ -376,6 +457,11 @@ void debug_init(at::Tensor buffer, const std::optional<at::Tensor> &indices,
 } // namespace dyn_emb
 
 void bind_initializer_op(py::module &m) {
+  m.def("normal_init_hbm_rows", &dyn_emb::normal_init_hbm_rows,
+        "Initialize newly placed FP32 HBM rows in original compacted order.",
+        py::arg("table_ptrs"), py::arg("rows"), py::arg("table_ids"),
+        py::arg("num_valid"), py::arg("dim"), py::arg("width"),
+        py::arg("params"), py::arg("per_table"), py::arg("state"));
 
   py::class_<dyn_emb::CurandStateContext>(m, "CurandStateContext")
       .def(py::init<>())

@@ -63,8 +63,19 @@ __global__ void table_resolve_rows_kernel(
       if (allocate) {
         // Keys in one batch are unique, so no other thread touches this slot.
         // ::atomicAdd: dyn_emb has its own overloads that hide the 64-bit one.
-        row = static_cast<int64_t>(::atomicAdd(
-            reinterpret_cast<unsigned long long *>(row_counters + tid), 1ull));
+        auto *counter = reinterpret_cast<unsigned long long *>(row_counters + tid);
+#if __CUDA_ARCH__ >= 700
+        // Distinct slots from one table reserve a contiguous range in one
+        // atomic operation. Existing rows and rejected keys never participate.
+        const unsigned peers = __match_any_sync(__activemask(), tid);
+        const int lane = threadIdx.x % warpSize, leader = __ffs(peers) - 1;
+        unsigned long long first = 0;
+        if (lane == leader)
+          first = ::atomicAdd(counter, static_cast<unsigned long long>(__popc(peers)));
+        row = __shfl_sync(peers, first, leader) + __popc(peers & ((1U << lane) - 1U));
+#else
+        row = static_cast<int64_t>(::atomicAdd(counter, 1ull));
+#endif
         CUDA_KERNEL_ASSERT(row < row_limits[tid]);
         rows[flat] = row;
       }
