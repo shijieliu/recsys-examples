@@ -3,6 +3,7 @@
 
 """Borrow optimizer moments on a single-owner, fixed-size mapped Adam table."""
 
+import os
 from functools import wraps
 from threading import RLock
 from weakref import ref
@@ -51,6 +52,9 @@ class HostAdamSnapshots:
 
     def update(self, values, grads, optimizer):
         if self._pending() is not values or values is None:
+            return False
+        if os.environ.get("DEMB_DETERMINISM_MODE") is not None:
+            self.materialize()
             return False
         descriptors, count = values._borrowed_adam_rows
         args = optimizer.get_opt_args()

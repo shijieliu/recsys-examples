@@ -3358,6 +3358,7 @@ class DynamicEmbStorage(Storage):
         if (owner is not None and owner.enabled and self._state.training
                 and copy_mode == CopyMode.VALUE and num_valid is not None
                 and bound >= owner.min_requests and capacity < 2**31
+                and os.environ.get("DEMB_DETERMINISM_MODE") is None
                 and not torch.cuda.is_current_stream_capturing()
                 and int(found[0].item()) == 0):
             values = owner.borrow(self._state, indices, table_ids, num_valid)

@@ -13,9 +13,11 @@ from dynamicemb.host_adam_snapshot import HostAdamSnapshots
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
 
 
-@pytest.mark.parametrize("case", ["hot", "mixed", "overlap", "queued", "erase", "raw_graph", "retained"])
+@pytest.mark.parametrize("case", ["hot", "mixed", "overlap", "queued", "erase", "raw_graph", "retained", "deterministic"])
 def test_host_adam_keeps_each_forward_snapshot(monkeypatch, case):
     monkeypatch.setattr(HostAdamSnapshots, "min_requests", 1)
+    if case == "deterministic":
+        monkeypatch.setenv("DEMB_DETERMINISM_MODE", "1")
     keys = torch.tensor([13, 13, 29], device="cuda")
     offsets = torch.tensor([0, 3], device="cuda")
     distinct = keys[[0, 2]]
@@ -47,7 +49,7 @@ def test_host_adam_keeps_each_forward_snapshot(monkeypatch, case):
         if case == "mixed":
             query[-1] = 43
         a = model(query, offsets)
-        assert (model._host_adam_snapshots._pending() is not None) == (not eager and case != "mixed")
+        assert (model._host_adam_snapshots._pending() is not None) == (not eager and case not in ("mixed", "deterministic"))
         observed = [a.detach().clone()]
         if case in ("overlap", "queued"):
             if case == "queued":
