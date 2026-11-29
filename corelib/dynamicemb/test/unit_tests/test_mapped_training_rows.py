@@ -204,3 +204,32 @@ def test_mapped_training_scatter_keeps_primary_rows_and_score(capacity, width):
     torch.testing.assert_close(values, wanted_values, rtol=0, atol=0)
     assert torch.equal(output_found, wanted_found)
     assert torch.equal(output_scores, wanted_scores)
+
+
+@pytest.mark.parametrize("width", [128, 384])
+def test_hybrid_scatter_with_mixed_table_alignment(width):
+    # All CTAs must pick the same grid stride when a later table is unaligned.
+    aligned = torch.arange(37 * width, dtype=torch.float32).pin_memory().view(37, width)
+    other = torch.arange(37 * width + 1, dtype=torch.float32).pin_memory()
+    unaligned = other[1:].view(37, width)
+    i = torch.arange(8193, device="cuda")
+    tids = (i % 2) * 271
+    bases = i.new_tensor([aligned.data_ptr()] * 271 + [unaligned.data_ptr()])
+    rows = i % 37
+    dest = i.flip(0)
+    out = torch.full((i.numel(), width), -1.0, device="cuda")
+    found = i % 5 != 0
+    out_found, out_scores = torch.zeros_like(found), torch.full_like(i, -1)
+    live = i.numel() - 7
+    gather_mapped_training_rows(
+        bases, rows, tids, out, i.new_tensor([live]), None,
+        (dest, found, i, out_found, out_scores),
+    )
+    hit = found & (i < live)
+    expected = torch.full_like(out, -1)
+    for tid, table in [(0, aligned), (271, unaligned)]:
+        selected = hit & (tids == tid)
+        expected[dest[selected]] = table.cuda()[rows[selected]]
+    assert torch.equal(out, expected)
+    assert torch.equal(out_found[dest], hit)
+    assert torch.equal(out_scores[dest[hit]], i[hit])

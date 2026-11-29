@@ -267,11 +267,25 @@ constexpr uint32_t kSavedAddressBit = uint32_t{1} << 31;
 // Evaluation supplies a compact int32 count; training may bound it on device.
 template <bool Fixed512, bool Training = false, typename Count>
 __global__ void read_mapped_rows(const int64_t *sources, const int *destinations,
-                                 const Count *count, uint8_t *out, int64_t row_bytes, int capacity) {
+                                 const Count *count, uint8_t *out, int64_t row_bytes, int capacity,
+                                 const int64_t *check_bases = nullptr, int64_t tables = 0) {
   constexpr int warps = 4;
   const int64_t n = count ? min(int64_t(capacity), int64_t(*count)) : capacity;
+  if (n <= 0) return;
+  int blocks = gridDim.x;
+  if constexpr (Training) {
+    if (check_bases) {
+      bool unaligned = false;
+      for (int64_t table = threadIdx.x; table < tables; table += blockDim.x) {
+        unaligned |= (check_bases[table] & 15) != 0;
+      }
+      // Sorted wide rows need fewer concurrent reads only on the vector path.
+      if (!__syncthreads_or(unaligned)) blocks = max(1, blocks / 2);
+      if (blockIdx.x >= blocks) return;
+    }
+  }
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  for (int64_t i = int64_t(blockIdx.x) * warps + warp; i < n; i += int64_t(gridDim.x) * warps) {
+  for (int64_t i = int64_t(blockIdx.x) * warps + warp; i < n; i += int64_t(blocks) * warps) {
     const uint64_t key = static_cast<uint64_t>(sources[i]);
     // Sorted training rows place all misses last. Every later grid-stride
     // entry of this warp is also a miss. Small unsorted gathers skip individually.
@@ -482,14 +496,18 @@ void gather_mapped_training_rows(const at::Tensor &bases, const at::Tensor &rows
     sources = std::move(sorted);
     positions = std::move(sorted_positions);
   }
+  const bool aligned_out = (reinterpret_cast<uintptr_t>(output.data_ptr()) & 15) == 0;
+  const bool wide_scatter = scatter && aligned_out && n >= kMinMappedSortRows &&
+                            (width == 512 || width == 1536);
   const int blocks = std::min<int64_t>(at::cuda::getCurrentDeviceProperties()->multiProcessorCount,
                                        (int64_t(n) + 3) / 4);
   auto launch = [&](auto fixed) {
     read_mapped_rows<decltype(fixed)::value, true><<<blocks, 128, 0, stream>>>(
         sources.data_ptr<int64_t>(), positions.data_ptr<int>(), live,
-        static_cast<uint8_t *>(output.data_ptr()), width, n);
+        static_cast<uint8_t *>(output.data_ptr()), width, n,
+        wide_scatter ? bases.data_ptr<int64_t>() : nullptr, bases.numel());
   };
-  if (width == 512 && !(reinterpret_cast<uintptr_t>(output.data_ptr()) & 15)) launch(std::true_type{});
+  if (width == 512 && aligned_out) launch(std::true_type{});
   else launch(std::false_type{});
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
 }
