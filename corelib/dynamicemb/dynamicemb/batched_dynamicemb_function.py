@@ -21,6 +21,7 @@ from typing import Callable, ContextManager, Optional, Tuple
 import torch
 from dynamicemb.async_erase import TableAccessGate, table_section
 from dynamicemb.dynamicemb_config import DynamicEmbPoolingMode, EvictedItemMode
+from dynamicemb.host_adam_snapshot import guard_host_adam_backward
 from dynamicemb.initializer import MultiTableInitializer, NormalInitializer
 from dynamicemb.key_value_table import (
     Cache,
@@ -1166,6 +1167,11 @@ def _generic_forward_path(
                 num_valid=num_unique,
             )
 
+        if hasattr(unique_values, "_borrowed_adam_rows"):
+            # The only host read for this fixed table proved there are no
+            # misses. Every row already belongs to storage.
+            return unique_values, None
+
         freq_for_admission = (
             gather_embedding(
                 accumulated_frequency, missing_indices, num_valid=num_missing
@@ -1464,6 +1470,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             return output_embs
 
     @staticmethod
+    @guard_host_adam_backward
     def backward(ctx, grads):
         with torch.cuda.nvtx.range("DynamicEmbeddingFunction.backward"):
             cache = ctx.cache
@@ -1585,6 +1592,9 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         )
 
                 if not ctx.use_counter and ctx.unique_values is not None:
+                    owner = getattr(storage, "_host_adam_snapshots", None)
+                    if owner is not None and owner.update(ctx.unique_values, unique_grads, optimizer):
+                        return (None,) * 12
                     # Per-table embedding dims (on the CUDA device) let the
                     # padded-buffer kernel place each row's optimizer state at the
                     # max_emb_dim offset using the row's own width. Provided

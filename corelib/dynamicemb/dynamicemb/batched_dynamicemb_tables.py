@@ -117,6 +117,9 @@ from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
 from torch import Tensor, nn  # usort:skip
 
 
+from dynamicemb.host_adam_snapshot import HostAdamSnapshots, guard_host_adam_call
+
+
 class StorageLayout(Enum):
     HBM_ONLY = "HBM-only (single tier, GPU)"
     HOST_ONLY = "Host-only (single tier, CPU)"
@@ -876,6 +879,23 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             self._storage = DynamicEmbStorage(self._dynamicemb_options, self._optimizer)
             self._storage_layout = StorageLayout.HBM_ONLY
 
+        self._host_adam_snapshots = None
+        if (
+            self._storage_layout == StorageLayout.HOST_ONLY
+            and self._optimizer_type == EmbOptimType.ADAM
+            and self._storage._state.uniform_value_shape
+            and self._storage._state.emb_dtype == torch.float32
+            and self._storage._state.emb_dim == 128
+            and self._storage._state.value_dim == 384
+            and self.output_dtype == torch.float32
+            and self.pooling_mode == DynamicEmbPoolingMode.NONE
+            and all(o.score_strategy == DynamicEmbScoreStrategy.TIMESTAMP for o in self._dynamicemb_options)
+            and all(o.evicted_item_mode == EvictedItemMode.DISCARD for o in self._dynamicemb_options)
+            and not self._storage.can_expand()
+        ):
+            self._host_adam_snapshots = HostAdamSnapshots(self.device_id)
+            self._storage._host_adam_snapshots = self._host_adam_snapshots
+
         _print_memory_consume(
             self._table_names,
             self._storage,
@@ -1136,6 +1156,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
 
     @property
     def tables(self) -> Storage:
+        if self._host_adam_snapshots is not None:
+            self._host_adam_snapshots.disable()
         return self._storage
 
     @property
@@ -1159,6 +1181,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
     def enable_prefetch(self, value: bool):
         self._enable_prefetch = value
 
+    @guard_host_adam_call
     def forward(
         self,
         indices: Tensor,
@@ -1403,6 +1426,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         """Return ``frequency_counters`` only if this group consumes them."""
         return frequency_counters if self._consumes_frequency_counters else None
 
+    @guard_host_adam_call
     def prefetch(
         self,
         indices: Tensor,
@@ -1670,6 +1694,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             stream,
         )
 
+    @guard_host_adam_call
     def fill_tables(
         self,
         load_factor: float = 0.95,
@@ -1926,6 +1951,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
             counter_table.dump(counter_key_path, counter_frequency_path, table_id)
 
+    @guard_host_adam_call
     def load(
         self,
         save_dir: str,
@@ -2360,6 +2386,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 return f"{name} mismatch (source {src} vs target {dst})"
         return None
 
+    @guard_host_adam_call
     def replay_increment(
         self,
         delta: "DeltaDumpResult",

@@ -3354,6 +3354,14 @@ class DynamicEmbStorage(Storage):
             and capacity < 2**31
             and not self._state.tables[0].is_device_buffer()
         )
+        owner = getattr(self, "_host_adam_snapshots", None)
+        if (owner is not None and owner.enabled and self._state.training
+                and copy_mode == CopyMode.VALUE and num_valid is not None
+                and bound >= owner.min_requests and capacity < 2**31
+                and not torch.cuda.is_current_stream_capturing()
+                and int(found[0].item()) == 0):
+            values = owner.borrow(self._state, indices, table_ids, num_valid)
+            return (*found, values)
         values = load_from_flat(
             self._state,
             indices,

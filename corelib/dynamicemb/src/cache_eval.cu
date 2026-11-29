@@ -15,11 +15,13 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 # limitations under the License.
 ******************************************************************************/
 
+#include "optimizer_kernel.cuh"
 #include "cache_batch.cuh"
 #include "cache_row_copy.cuh"
 #include "segment_offsets.cuh"
 #include "table_operation/kernels.cuh"
 #include <c10/cuda/CUDAGuard.h>
+#include <ATen/cuda/CUDAEvent.h>
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_select.cuh>
 
@@ -582,12 +584,14 @@ __global__ void write_mapped_rows(const int64_t *addresses, const int *positions
   }
 }
 
+using AdamRows = std::tuple<at::Tensor, at::Tensor>;
+
 template <bool Store>
 void transfer_mapped_training_rows(
     const at::Tensor &bases, const at::Tensor &rows, const at::Tensor &tids,
     const at::Tensor &values, const CacheOptionalTensor &num_valid,
     std::optional<int64_t> host_num_valid, const std::optional<TrainingScatter> &scatter,
-    const CacheOptionalTensor &input_rows) {
+    const CacheOptionalTensor &input_rows, AdamRows *described = nullptr) {
   const auto dev = values.device();
   TORCH_CHECK(values.is_cuda() && values.dim() == 2 && values.size(1) > 0 &&
               values.is_contiguous() && values.size(0) <= INT_MAX, "invalid mapped training value buffer");
@@ -649,6 +653,10 @@ void transfer_mapped_training_rows(
     sources = std::move(sorted);
     positions = std::move(sorted_positions);
   }
+  if (described) {
+    *described = {std::move(sources), std::move(positions)};
+    return;
+  }
   if constexpr (Store) {
     // Limit outstanding host pages so that stores from adjacent CTAs can
     // actually reuse a region before the next group reaches the PCIe link.
@@ -694,6 +702,96 @@ void store_mapped_training_rows(const at::Tensor &bases, const at::Tensor &rows,
                                 const CacheOptionalTensor &input_rows) {
   transfer_mapped_training_rows<true>(bases, rows, tids, values, num_valid, host_num_valid,
                                       std::nullopt, input_rows);
+}
+
+// The module serializes this lease with every writer which can change its source rows.
+template <bool Update, bool WeightsOnly>
+__global__ void visit_host_adam_rows(const int64_t *addresses, const int *positions,
+                                     const int64_t *live, int bound, float4 *values,
+                                     const float *grads, AdamVecOptimizer<float, float> adam) {
+  const int lane = threadIdx.x % 32;
+  const int64_t n = counted_limit(live, bound);
+  for (int64_t i = int64_t(blockIdx.x) * 4 + threadIdx.x / 32; i < n; i += gridDim.x * 4) {
+    const uint64_t key = addresses[i];
+    if (!key) {
+      if (bound >= kMinMappedSortRows) return;
+      continue;
+    }
+    const uint32_t packed = positions[i];
+    auto *host = reinterpret_cast<float4 *>(mapped_address(key, packed));
+    const int64_t row = packed & ~kSavedAddressBit;
+    float4 *snapshot = values + row * 96;
+    if constexpr (WeightsOnly) {
+      snapshot[lane] = host[lane];
+    } else {
+      snapshot[32 + lane] = host[32 + lane];
+      snapshot[64 + lane] = host[64 + lane];
+      if constexpr (Update) {
+        adam.update4({grads + row * 128, reinterpret_cast<float *>(snapshot), 128, 128});
+        host[lane] = snapshot[lane];
+        host[32 + lane] = snapshot[32 + lane];
+        host[64 + lane] = snapshot[64 + lane];
+      }
+    }
+  }
+}
+
+void apply_host_adam_rows(const AdamRows &described, const at::Tensor &values,
+                          const at::Tensor &count, const CacheOptionalTensor &gradient,
+                          bool weights_only, double lr, double beta1, double beta2,
+                          double eps, double decay, uint32_t step, bool finish) {
+  const auto &[addresses, positions] = described;
+  const auto dev = values.device();
+  const c10::cuda::CUDAGuard guard(dev);
+  check_vector(addresses, dev, at::kLong, "Adam row pointers");
+  check_vector(positions, dev, at::kInt, "Adam row positions");
+  const int64_t n = addresses.numel();
+  TORCH_CHECK(n == positions.numel() && n <= INT_MAX && values.is_cuda() &&
+              values.scalar_type() == at::kFloat && values.is_contiguous() &&
+              values.dim() == 2 && values.size(0) >= n && values.size(1) == 384,
+              "invalid host Adam snapshot");
+  if (gradient) TORCH_CHECK(!weights_only && gradient->device() == dev &&
+                            gradient->scalar_type() == at::kFloat && gradient->is_contiguous() &&
+                            gradient->dim() == 2 && gradient->size(0) == values.size(0) &&
+                            gradient->size(1) == 128, "invalid host Adam gradient");
+  const auto *live = counted_num_valid_ptr(count, dev);
+  if (!n) return;
+  const int blocks = std::min<int64_t>((n + 3) / 4,
+                                       at::cuda::getCurrentDeviceProperties()->multiProcessorCount);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  auto launch = [&](auto update, auto weights) {
+    visit_host_adam_rows<decltype(update)::value, decltype(weights)::value><<<blocks, 128, 0, stream>>>(
+      addresses.data_ptr<int64_t>(), positions.data_ptr<int>(), live, n,
+      reinterpret_cast<float4 *>(values.data_ptr<float>()), gradient ? gradient->data_ptr<float>() : nullptr,
+      {float(lr), float(beta1), float(beta2), float(eps), float(decay), step});
+  };
+  if (weights_only) launch(std::false_type{}, std::true_type{});
+  else if (gradient) launch(std::true_type{}, std::false_type{});
+  else launch(std::false_type{}, std::false_type{});
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  if (finish) {
+    // The producer used the default stream and could not have been captured.
+    // A caller may currently be capturing an unrelated nonblocking stream.
+    // Synchronize just this producer event before exposing raw writable data.
+    at::cuda::CUDAEvent ready;
+    ready.record(stream);
+    cudaStreamCaptureMode original = cudaStreamCaptureModeRelaxed;
+    C10_CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&original));
+    const auto waited = cudaEventSynchronize(ready.event());
+    const auto restored = cudaThreadExchangeStreamCaptureMode(&original);
+    C10_CUDA_CHECK(restored);
+    C10_CUDA_CHECK(waited);
+  }
+}
+
+AdamRows borrow_host_adam_rows(const at::Tensor &bases, const at::Tensor &rows, const at::Tensor &tids,
+                               const at::Tensor &values, const at::Tensor &count) {
+  AdamRows described;
+  TORCH_CHECK(rows.numel() > 0, "expected a nonempty Adam snapshot");
+  transfer_mapped_training_rows<false>(bases, rows, tids, values, count, std::nullopt,
+                                       std::nullopt, std::nullopt, &described);
+  apply_host_adam_rows(described, values, count, std::nullopt, true, 0, 0, 0, 0, 0, 0, false);
+  return described;
 }
 
 Table eval_table(const at::Tensor &storage, int64_t capacity, int64_t words,
@@ -902,6 +1000,8 @@ std::tuple<at::Tensor, CacheOptionalTensor, CacheOptionalTensor> lookup_embeddin
 } // namespace dyn_emb
 
 void bind_cache_eval(py::module &m) {
+  m.def("_borrow_host_adam_rows", &dyn_emb::borrow_host_adam_rows);
+  m.def("_apply_host_adam_rows", &dyn_emb::apply_host_adam_rows);
   m.def("gather_mapped_training_rows", &dyn_emb::gather_mapped_training_rows,
         py::arg("table_ptrs"), py::arg("rows"), py::arg("table_ids"), py::arg("output"),
         py::arg("num_valid") = py::none(), py::arg("host_num_valid") = py::none(),
