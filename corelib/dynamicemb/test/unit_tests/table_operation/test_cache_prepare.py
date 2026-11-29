@@ -646,3 +646,49 @@ def test_eval_lookup_copies_final_rows(dtype, host_n, device_n, cache_width, off
         else:
             continue
         assert torch.equal(values[i, :dim], expected[:dim])
+
+
+@pytest.mark.parametrize("main,overflow,erase", [
+    (512, 0, 0), (1024, 0, 0), (1024, 37, 0), (1024, 37, 11),
+])
+def test_gated_probe_with_bucket_sizes(main, overflow, erase):
+    live = 4101
+    keys = torch.arange(1, live + 9, device="cuda", dtype=torch.int64)
+    tids = torch.zeros_like(keys)
+    cache = get_scored_table([1024], bucket_capacity=1024, enable_overflow=True)
+    backing = get_scored_table([16384], bucket_capacity=128, use_rows=True)
+    score = ScoreArg("timestamp", None, ScorePolicy.CONST)
+    cache.insert(keys[:main], tids[:main], score)
+    if overflow:
+        # Pin every main slot so the extra keys land in overflow.
+        cache._ref_counter[:main].fill_(1)
+        cache.insert_and_evict_with_counter_and_overflow(
+            keys[main:main + overflow], tids[main:main + overflow], score,
+        )
+    if erase:
+        cache._ref_counter[:main].zero_()
+        cache.erase(keys[:erase], tids[:erase])
+    assert cache.bucket_sizes.tolist() == [main - erase]
+    assert cache.overflow_bucket_sizes.tolist() == [overflow]
+
+    backing.insert(keys[:live], tids[:live], score)
+    values = torch.zeros((16384, 128), device="cuda")
+    layout = (_ids([values.data_ptr()]), None, None, 128, 128, torch.float32)
+    clock = (None, ScorePolicy.GLOBAL_TIMER)
+    def run(sizes):
+        return prepare_cache_lookup(
+            keys, _ids([0, live]), *_maps(cache, backing), layout, clock, clock,
+            ("constant", [0.0], None, None, 0.0, False, False),
+            deferred_sources=torch.empty(0, device="cuda", dtype=torch.long),
+            gated=True, cache_sizes=sizes,
+        )
+    initial_pins = cache._ref_counter.clone()
+    reference = run(None)
+    reference_pins = cache._ref_counter.clone()
+    cache._ref_counter.copy_(initial_pins)
+    result = run((cache.bucket_sizes, cache.overflow_bucket_sizes))
+    expected_misses = (keys[:live] <= erase) | (keys[:live] > main + overflow)
+    assert torch.equal(result[0][:live], expected_misses)
+    assert torch.equal(result[1][:live], reference[1][:live])
+    assert torch.equal(cache._ref_counter, reference_pins)
+    assert int(result[3]) == int(expected_misses.sum())
