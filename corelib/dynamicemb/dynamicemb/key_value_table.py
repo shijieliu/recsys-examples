@@ -1491,11 +1491,8 @@ def load_from_flat_by(
         out_rows,
         num_valid=num_valid,
         host_num_valid=host_num_valid,
-        uniform_value_dim=(
-            state.value_dim
-            if state.uniform_value_shape and not state.key_index_map.enable_overflow_
-            else 0
-        ),
+        # Main and overflow slots index the same per-table value buffer.
+        uniform_value_dim=state.value_dim if state.uniform_value_shape else 0,
     )
 
 
