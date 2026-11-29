@@ -192,18 +192,24 @@ __device__ bool rank_short_lru(ScoreType (&scores)[kSlotsPerThread],
 }
 
 // Read four 512-byte rows per warp before writing the vectors to staging.
+template <bool Placement>
 __device__ void read_cache_prefix(CacheReadPrefix prefix, int64_t live) {
   constexpr int warps = kThreads / 32, rows_per_warp = 4;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const int64_t rows = prefix.rows < live ? prefix.rows : live;
+  const int64_t total = prefix.rows < live ? prefix.rows : live;
+  // A longer placement has more time to overlap host reads. Let it take
+  // three quarters of the prefix when the live input exceeds two prefixes.
+  const int64_t ranked = live > 2 * prefix.rows ? total / 4 : total / 2;
+  const int64_t start = Placement ? ranked : 0;
+  const int64_t rows = Placement ? total - ranked : ranked;
   for (int64_t first = int64_t(blockIdx.x) * warps * rows_per_warp + warp;
        first < rows; first += int64_t(prefix.blocks) * warps * rows_per_warp) {
     CacheTransfer transfers[rows_per_warp];
 #pragma unroll
     for (int j = 0; j < rows_per_warp; ++j) {
       const int64_t row = first + j * warps;
-      transfers[j].src = row < rows ? reinterpret_cast<const uint4 *>(prefix.sources[row]) : nullptr;
-      transfers[j].dst = row < rows ? prefix.staged + row * 32 : nullptr;
+      transfers[j].src = row < rows ? reinterpret_cast<const uint4 *>(prefix.sources[start + row]) : nullptr;
+      transfers[j].dst = row < rows ? prefix.staged + (start + row) * 32 : nullptr;
     }
     copy_cache_transfers<32>(transfers, lane);
   }
@@ -212,13 +218,13 @@ __device__ void read_cache_prefix(CacheReadPrefix prefix, int64_t live) {
 // Reader blocks stay off the placement worklist so PCIe latency cannot
 // delay placement of the keys owned by the first blocks.
 template <typename Table, typename Traits, typename... Args>
-__global__ void place_cache_with_reads(CacheReadPrefix prefix, int64_t first,
+__global__ void place_cache_with_reads(CacheReadPrefix prefix,
                                       int64_t bound, const int64_t *count,
                                       const int64_t *backing_count, Args... args) {
   const int64_t live = counted_limit(count, bound);
   if (blockIdx.x < prefix.blocks) {
-    if (live >= kMinOrderedVictims && live > first && !*backing_count)
-      read_cache_prefix(prefix, live - first);
+    if (live >= kMinOrderedVictims && !*backing_count)
+      read_cache_prefix<true>(prefix, live);
     return;
   }
   insert_and_evict_body<Table, Traits, RankedCacheLru>(args..., prefix.blocks);
@@ -234,7 +240,7 @@ __global__ void rank_cache_victims(Table table, const int32_t *pins,
   if constexpr (ReadPrefix) {
     if (bid < prefix.blocks) {
       // Preparation has already initialized and staged mixed batches.
-      if (n >= kMinOrderedVictims && !*backing_count) read_cache_prefix(prefix, n);
+      if (n >= kMinOrderedVictims && !*backing_count) read_cache_prefix<false>(prefix, n);
       return;
     }
     bid -= prefix.blocks;
@@ -326,13 +332,11 @@ std::optional<EvictionResult> try_ranked_cache_reservation(
     auto *pins_ptr = pins.data_ptr<int32_t>();
     auto **key_slots = reinterpret_cast<Key **>(locks.data_ptr());
     auto *status_ptr = status.data_ptr<int64_t>();
-    auto rank_prefix = prefix;
-    rank_prefix.rows = prefix.rows / 2;
     auto launch_rank = [&](auto read_prefix) {
       constexpr bool read = decltype(read_prefix)::value;
       const auto blocks = buckets + (read ? prefix.blocks : 0);
       rank_cache_victims<read><<<blocks, kThreads, 0, stream>>>(
-          table, pins_ptr, n, live, buckets, ranked, backing_count.data_ptr<int64_t>(), status_ptr, rank_prefix);
+          table, pins_ptr, n, live, buckets, ranked, backing_count.data_ptr<int64_t>(), status_ptr, prefix);
     };
     if (prefix.blocks) launch_rank(std::true_type{});
     else launch_rank(std::false_type{});
@@ -340,11 +344,8 @@ std::optional<EvictionResult> try_ranked_cache_reservation(
     const auto grid = counted_grid((n + keys_per_block - 1) / keys_per_block, kThreads);
     auto place = [&](auto... args) {
       if (prefix.blocks) {
-        const int64_t first = rank_prefix.rows;
-        CacheReadPrefix rest{prefix.sources + first, prefix.staged + first * 32,
-                             prefix.rows - first, prefix.blocks};
         place_cache_with_reads<Table, Traits><<<grid + prefix.blocks, kThreads, 0, stream>>>(
-            rest, first, n, live, backing_count.data_ptr<int64_t>(), args...,
+            prefix, n, live, backing_count.data_ptr<int64_t>(), args...,
             uint64_t{0}, live, status_ptr, RefusedOutput::PackedStatus, ranked);
       } else {
         table_insert_and_evict_kernel<Table, Traits, RankedCacheLru><<<grid, kThreads, 0, stream>>>(

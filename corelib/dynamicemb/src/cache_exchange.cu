@@ -641,7 +641,7 @@ ExchangeResult exchange_cache_storage(
       n >= kMinOrderedVictims) {
     prefix_read = {deferred_sources->data_ptr<int64_t>(), static_cast<uint4 *>(values.data_ptr()),
                    std::min<int64_t>(n, (24 << 20) / width_bytes),
-                   std::max(1, at::cuda::getCurrentDeviceProperties()->multiProcessorCount / 4)};
+                   std::max(1, at::cuda::getCurrentDeviceProperties()->multiProcessorCount / 16)};
   }
   try {
     auto ranked = !deterministic && std::get<1>(cache_score) == ScorePolicyType::GlobalTimer
