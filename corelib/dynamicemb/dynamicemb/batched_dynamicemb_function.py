@@ -1473,6 +1473,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
             ctx.unique_values = unique_values
             ctx.writeback_mask = writeback_mask
             ctx.num_unique = num_unique
+            ctx.num_input = prefetch_state.num_input
 
             return output_embs
 
@@ -1543,6 +1544,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         layout.batch_size,
                         ctx.max_emb_dim,
                         grad_rows=ctx.out_rows,
+                        num_input=ctx.num_input,
                     )
 
             optimizer.step()

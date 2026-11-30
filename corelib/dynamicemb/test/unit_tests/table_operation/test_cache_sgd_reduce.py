@@ -6,9 +6,10 @@ import torch
 import dynamicemb_extensions as ops
 
 
+@pytest.mark.parametrize("padding", [0, 35])
 @pytest.mark.parametrize("offset", [0, 1])
 @pytest.mark.parametrize("inverse_dtype", [torch.int64, torch.uint64])
-def test_sorted_pooled_sgd_cache_rows(offset, inverse_dtype):
+def test_sorted_pooled_sgd_cache_rows(offset, inverse_dtype, padding):
     # Includes groups on both sides of 32-occurrence chunk boundaries. The two
     # hottest keys span several of the previous reduction's atomic windows.
     lengths = [1, 12, 31, 33, 65, 97, 1, 1445, 8193, 11]
@@ -53,6 +54,8 @@ def test_sorted_pooled_sgd_cache_rows(offset, inverse_dtype):
                                None, ops.PoolingMode.KSum, 128, None, True)
     ops.sgd_update_and_unpin_cache(reduced, rows, slots, table_ids, ptrs(ref),
                                    *pin_args, expected_pins, count, .125)
+    # Compare a poisoned capacity suffix against the compact reference above.
+    inverse = torch.cat((inverse, inverse.new_full((padding,), 1 << 47)))
     ops.reduce_pooled_cache_sgd(inverse, grad, offsets, batch, rows, slots, table_ids,
                                 ptrs(actual), *pin_args, pins, count, .125)
     for a, b in zip(actual, ref):
