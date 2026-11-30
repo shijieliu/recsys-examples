@@ -328,6 +328,16 @@ struct LinearBucket {
       return ProbeResult::Exhausted;
     }
 
+    // Bucket widths and probe offsets are multiples of 16 digest bytes.
+    // A raw table view may only be aligned for its 64-bit keys and scores.
+    if (reinterpret_cast<uintptr_t>(digests(0)) % alignof(DigestBuffer) == 0)
+      return probe_digests<true>(key, iter, step);
+    return probe_digests<false>(key, iter, step);
+  }
+
+  template <bool VectorAligned>
+  __forceinline__ __device__ ProbeResult
+  probe_digests(KeyType key, Iterator &iter, int64_t &step) const {
     auto hashcode = hash(key);
     auto digest = hashcode_to_digest(hashcode);
     auto digest_vec = digest_to_vector(digest);
@@ -342,22 +352,19 @@ struct LinearBucket {
     auto empty_digest = key_to_digest(EmptyKey);
     auto empty_vec = digest_to_vector(empty_digest);
 
-    ProbeResult result = ProbeResult::Init;
-
     for (; step < capacity_; step += Stride) {
-
-      auto buffer = *(reinterpret_cast<DigestBuffer *>(digests(iter)));
-      // DigestBuffer buffer;
-
       constexpr int Length = NumVectorPerBuffer;
-
-      DigestVector vec[Length] = {buffer.x, buffer.y, buffer.z, buffer.w};
-      // digest_buffer_to_vector(buffer, vec);
-
-      // vec[0] = buffer.x;
-      // vec[1] = buffer.y;
-      // vec[2] = buffer.z;
-      // vec[3] = buffer.w;
+      DigestVector vec[Length];
+      if constexpr (VectorAligned) {
+        digest_buffer_to_vector(
+            *reinterpret_cast<const DigestBuffer *>(digests(iter)), vec);
+      } else {
+        const auto *words =
+            reinterpret_cast<const DigestVector *>(digests(iter));
+#pragma unroll
+        for (int i = 0; i < Length; ++i)
+          vec[i] = words[i];
+      }
 
       for (int i = 0; i < Length; i++) {
 

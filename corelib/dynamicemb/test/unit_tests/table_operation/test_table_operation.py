@@ -17,10 +17,12 @@ import os
 import random
 from typing import List
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 import torchrec
+from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import (
     InsertResult,
@@ -1140,6 +1142,43 @@ ROWS = pytest.mark.parametrize("use_rows", [False, True], ids=["slots", "rows"])
 def _nv(n):
     """The count as a view into a longer tensor, as ``table_offsets[T:T + 1]`` is."""
     return torch.tensor([-7, n, -7], dtype=torch.int64, device="cuda")[1:2]
+
+
+@pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
+@pytest.mark.parametrize("width", [128, 1024])
+@pytest.mark.parametrize("offset", [0, 8])
+def test_insert_probe_raw_bucket_alignment(dtype, width, offset):
+    table = get_scored_table([width], bucket_capacity=width, key_type=dtype)
+    # Put every key's home in the final digest block so a second probe wraps.
+    candidates = np.arange(8192, dtype=np.uint64)
+    if dtype == torch.uint64:
+        candidates += np.uint64(1 << 63)
+    homes = murmur3_fmix64(candidates) % np.uint64(width)
+    keys = torch.from_numpy(candidates[homes >= width - 16][:21]).cuda().view(dtype)
+    tids = torch.zeros(keys.numel(), dtype=torch.int64, device=keys.device)
+    score = ScoreArg("timestamp", None, ScorePolicy.CONST)
+    slots = table.insert(keys[:20], tids[:20], score)
+    wrapped = (slots < 4).nonzero().flatten()
+    assert wrapped.numel() == 4
+
+    storage = table.table_storage_
+    guarded = storage.new_full((offset + storage.numel() + 16,), 0xA5)
+    table.table_storage_ = guarded.narrow(0, offset, storage.numel())
+    table.table_storage_.copy_(storage)
+    assert table.table_storage_.data_ptr() % 16 == offset
+
+    # Query a wrapped resident, then a new key, with a poisoned capacity tail.
+    idx = int(wrapped[0])
+    request = torch.cat([keys[idx : idx + 1], keys[20:21], keys[:1]])
+    tids[2] = 1 << 50
+    out = table.insert(request, tids[:3], score, num_valid=_nv(2))
+    assert out[0] == slots[idx]
+    assert 0 <= out[1] < width and (out[1] != slots).all()
+    stored_keys = table.table_storage_[: width * 8].view(torch.int64)
+    assert stored_keys[out[1]] == keys[20].view(torch.int64)
+    assert int(table.bucket_sizes.sum()) == 21
+    assert (guarded[:offset] == 0xA5).all()
+    assert (guarded[offset + storage.numel() :] == 0xA5).all()
 
 
 def _unset(m, dtype=torch.uint8, value=UNSET):
