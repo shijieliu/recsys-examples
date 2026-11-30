@@ -925,8 +925,18 @@ __device__ __forceinline__ void insert_and_evict_body(
     // regular CAS/retry sequence, including changes since cache preparation.
     bool exhausted = false;
     if constexpr (ProbingGroupSize == 32) {
-      if (table_cap > 0)
-        exhausted = cache_warp_find<false, true>(bucket, key, hashcode) == -1;
+      if (table_cap > 0) {
+        // Another insertion can publish a prepared miss before reservation.
+        // A full bucket still needs exact key comparisons, but it has no
+        // vacant slot. Read 16 tags per lane and skip empty-tag comparisons.
+        cuda::atomic_ref<int, cuda::thread_scope_device> size(bucket_sizes[bucket_id]);
+        if (bucket.capacity() == 1024 && (reinterpret_cast<uintptr_t>(bucket.digests(0)) & 15) == 0 &&
+            size.load(cuda::memory_order_relaxed) == 1024) {
+          exhausted = find_packed_cache_slot<1024, ProbingGroupSize, true>(bucket, key, hashcode) < 0;
+        } else {
+          exhausted = cache_warp_find<false, true, ProbingGroupSize>(bucket, key, hashcode) == -1;
+        }
+      }
       if (threadIdx.x % 32 != 0) continue;
     }
     ScoreType score = Policy::get(score_input, i);
