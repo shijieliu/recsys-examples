@@ -162,7 +162,8 @@ def test_a_batch_that_fits_is_not_refused():
     assert counter.sum().item() == keys.numel()
 
 
-def test_dense_reservation_evicts_oldest_unpinned_rows(monkeypatch):
+@pytest.mark.parametrize("half", [0, 1])
+def test_dense_reservation_evicts_oldest_unpinned_rows(monkeypatch, half):
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     model = make_model()
     # One full main bucket. Hold 25 rows for an outstanding prefetch and set
@@ -174,8 +175,17 @@ def test_dense_reservation_evicts_oldest_unpinned_rows(monkeypatch):
     prefetch(model, old[:25])
     table = model._cache._state.key_index_map
     name = table.score_names_[0]
-    _, present, _ = table.lookup(old, tids, ScoreArg(name, old, ScorePolicy.ASSIGN))
+    readonly = ScoreArg(name, None, ScorePolicy.CONST)
+    _, present, resident_slots = table.lookup(old, tids, readonly)
     assert present.all()
+    # Make the oldest unpinned slot lie in the selected half of the bucket.
+    # Keep lower scores on the 25 pinned rows to exercise their protection.
+    ages = (resident_slots - half * (CACHE_ROWS // 2)) % CACHE_ROWS
+    scores = ages + 25
+    scores[:25] = old[:25]
+    table.lookup(old, tids, ScoreArg(name, scores, ScorePolicy.ASSIGN))
+    expected = torch.ones_like(present)
+    expected[25 + torch.argsort(scores[25:])[:500]] = False
 
     # More than 4K input rows choose ranked reservation; 500 unique misses
     # must displace exactly the first 500 unpinned rows.
@@ -185,14 +195,14 @@ def test_dense_reservation_evicts_oldest_unpinned_rows(monkeypatch):
     def publish_before_exchange(*args, **kwargs):
         # A callback or another stream can make a prepared miss resident.
         # Reservation must find it and use its existing slot.
-        table.insert(incoming[:1], tids[:1], ScoreArg(name, None, ScorePolicy.GLOBAL_TIMER))
+        published = table.insert(incoming[:1], tids[:1], ScoreArg(name, None, ScorePolicy.GLOBAL_TIMER))
+        assert published.item() // (CACHE_ROWS // 2) == half
         return exchange(*args, **kwargs)
 
     monkeypatch.setattr(lookup, "exchange_cache_storage", publish_before_exchange)
     prefetch(model, incoming.repeat(10))
-    readonly = ScoreArg(name, None, ScorePolicy.CONST)
     _, present, _ = table.lookup(old, tids, readonly)
-    torch.testing.assert_close(present, (old < 25) | (old >= 525))
+    torch.testing.assert_close(present, expected)
     _, present, slots = table.lookup(incoming, torch.zeros_like(incoming), readonly)
     assert present.all() and slots.unique().numel() == incoming.numel()
     assert int(table._ref_counter.sum()) == 525

@@ -233,7 +233,11 @@ __device__ __forceinline__ bool full_cache_bucket_contains(
   bool found = false;
   while (flags) {
     const int bit = __ffsll(flags) - 1;
-    const int slot = lane * 16 + (bit / 32) * 512 + (bit % 32) / 8 * 4 + bit % 4;
+    // Each half contributes 32 flag bits. Within a half, each flag byte
+    // represents four adjacent key slots in one 32-bit digest word.
+    const int half = bit / 32;
+    const int word = (bit % 32) / 8;
+    const int slot = half * 512 + lane * 16 + word * 4 + bit % 4;
     auto *candidate = reinterpret_cast<typename Bucket::AtomicKey *>(bucket.keys(slot));
     if (candidate->load(cuda::memory_order_relaxed) == key) {
       found = true;
