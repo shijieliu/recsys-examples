@@ -15,8 +15,11 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 # limitations under the License.
 ******************************************************************************/
 
+#include "../cache_batch.cuh"
 #include "jit/jit_link.h"
+#include "kernels.cuh"
 #include "table.cuh"
+#include <c10/cuda/CUDAGuard.h>
 
 namespace dyn_emb {
 
@@ -82,11 +85,96 @@ std::vector<at::Tensor> tensor_partition(at::Tensor input,
   return result;
 }
 
+// The caller owns the table access gate and supplies distinct training keys.
+// Concurrent optimizer kernels may release pins, so increments remain atomic.
+__global__ void probe_gated_hbm_keys(LinearBucketTable<LinearBucket<int64_t>> table,
+                                    const int64_t *keys, const int64_t *ranges, int64_t tables,
+                                    const int64_t *buckets, const int64_t *row_map, int32_t *pins,
+                                    int64_t bound, int64_t *tids, int64_t *slots, int64_t *rows,
+                                    bool *found) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= counted_limit(ranges + tables, bound)) return;
+  const int64_t t = tables == 1 ? 0 : binary_search_upper_bound(ranges, tables, i);
+  const int64_t key = keys[i];
+  int64_t slot = -1, row = -1;
+  using Bucket = LinearBucket<int64_t>;
+  using Table = LinearBucketTable<Bucket>;
+  if (Bucket::is_valid(key)) {
+    const auto hash = Table::hash(key);
+    int64_t bid = 0, begin = 0, size = 0;
+    table.home_bucket(buckets, t, hash, &bid, &begin, &size);
+    if (size) {
+      auto bucket = table[bid];
+      auto pos = find_packed_slot<128>(bucket, key, hash, row_map + bid * 128);
+      if (pos >= 0) {
+        using Policy = ScorePolicy<ScorePolicyType::GlobalTimer>;
+        Policy::update(bucket.scores(pos), Policy::get(nullptr, 0));
+        auto flat = bid * 128 + pos;
+        slot = (bid - begin) * 128 + pos;
+        row = row_map[flat];
+        CUDA_KERNEL_ASSERT(row >= 0);
+        ::atomicAdd(pins + flat, 1);
+      }
+    }
+  }
+  tids[i] = t;
+  slots[i] = slot;
+  rows[i] = row;
+  found[i] = slot >= 0;
+}
+
+auto probe_hbm_training(const at::Tensor &keys, const at::Tensor &ranges,
+                        const BackingLookupMap &map, const at::Tensor &pins,
+                        std::optional<int64_t> host_num_valid) {
+  const auto &[storage, offsets, width, row_map, words, caps] = map;
+  const auto dev = keys.device();
+  const auto tables = ranges.numel() - 1;
+  const int64_t n = keys.numel(), slots_n = pins.numel();
+  constexpr auto slot_bytes = sizeof(int64_t) + sizeof(DigestType) + sizeof(ScoreType);
+  TORCH_CHECK(keys.is_cuda() && keys.is_contiguous() && keys.dim() == 1 &&
+                  keys.scalar_type() == at::kLong && tables > 0,
+              "expected CUDA int64 unique keys and table offsets");
+  TORCH_CHECK(width == 128 && words == 1 && row_map && slots_n % width == 0 &&
+                  storage.numel() % slot_bytes == 0 && storage.numel() / slot_bytes == slots_n,
+              "expected 128-slot, single-score HBM buckets with one row and pin per slot");
+  const auto check = [&](const at::Tensor &v, at::ScalarType type, int64_t count, const char *name) {
+    TORCH_CHECK(v.device() == dev && v.dim() == 1 && v.is_contiguous() &&
+                    v.scalar_type() == type && v.numel() == count, "invalid ", name);
+  };
+  check(ranges, at::kLong, tables + 1, "unique offsets");
+  check(offsets, at::kLong, tables + 1, "bucket offsets");
+  check(storage, at::kByte, storage.numel(), "hash storage");
+  check(*row_map, at::kLong, slots_n, "slot-to-row map");
+  check(pins, at::kInt, slots_n, "reference counters");
+  if (caps) check(*caps, at::kLong, tables, "global capacities");
+  const auto bound = std::clamp<int64_t>(host_num_valid.value_or(n), 0, n);
+  c10::cuda::CUDAGuard guard(dev);
+  auto slots = at::empty_like(keys), rows = at::empty_like(keys), tids = at::empty_like(keys);
+  auto found = at::empty({n}, keys.options().dtype(at::kBool));
+  if (bound) {
+    using Table = LinearBucketTable<LinearBucket<int64_t>>;
+    Table table(storage.data_ptr<uint8_t>(), slots_n / width, width, words,
+                caps ? caps->data_ptr<int64_t>() : nullptr);
+    auto stream = at::cuda::getCurrentCUDAStream(dev.index());
+    probe_gated_hbm_keys<<<(bound + 255) / 256, 256, 0, stream>>>(
+        table, keys.data_ptr<int64_t>(), ranges.data_ptr<int64_t>(), tables,
+        offsets.data_ptr<int64_t>(), row_map->data_ptr<int64_t>(), pins.data_ptr<int32_t>(),
+        bound, tids.data_ptr<int64_t>(), slots.data_ptr<int64_t>(), rows.data_ptr<int64_t>(),
+        found.data_ptr<bool>());
+    DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  return std::make_tuple(tids, slots, rows, found);
+}
+
 } // namespace dyn_emb
 
 namespace py = pybind11;
 
 void bind_table_operation(py::module &m) {
+  m.def("probe_hbm_training", &dyn_emb::probe_hbm_training,
+        "Probe distinct keys under the training table gate, refresh timestamps and pin hits.",
+        py::arg("unique_keys"), py::arg("unique_offsets"), py::arg("map"),
+        py::arg("pins"), py::arg("host_num_valid") = py::none());
 
   m.def("tensor_partition", &dyn_emb::tensor_partition,
         "split the tensor into several sub-partitions.", py::arg("input"),

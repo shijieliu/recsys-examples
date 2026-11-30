@@ -128,7 +128,8 @@ static void table_lookup_with_overflow_single_score(
     at::Tensor ovf_storage, int64_t ovf_bucket_capacity,
     at::Tensor ovf_output_offsets, int64_t num_scores,
     int64_t const *global_caps_ptr, int64_t num_total,
-    int64_t const *num_valid_ptr, CacheLookupRows cache = {}) {
+    int64_t const *num_valid_ptr, CacheLookupRows cache = {},
+    const JointBackingLookup *joint = nullptr) {
 
   auto key_type = get_data_type(keys);
 
@@ -179,17 +180,51 @@ static void table_lookup_with_overflow_single_score(
     auto ovf_table = Table(reinterpret_cast<uint8_t *>(ovf_storage.data_ptr()),
                            ovf_num_buckets, ovf_bucket_capacity, num_scores);
 
-    // Segmented cache prefetch scans a full bucket with one warp per key.
-    constexpr int probe_group = CachePrefetch ? 32 : 1;
-    constexpr int keys_per_block = BLOCK_SIZE / probe_group;
+    if constexpr (CachePrefetch) {
+      if (joint) {
+        const auto &[storage, offsets, width, rows, words, global] = joint->map;
+        const auto &[pointers, emb_dims, value_dims, max_emb, max_value, dtype] = joint->layout;
+        const int64_t bucket_bytes = width * (sizeof(KeyType) + sizeof(DigestType) + words * sizeof(ScoreType));
+        Table backing(storage.data_ptr<uint8_t>(), storage.numel() / bucket_bytes, width,
+                      words, global_capacities_ptr(global, offsets));
+        BackingValueLookup values{
+            rows ? rows->data_ptr<int64_t>() : nullptr, pointers.data_ptr<int64_t>(),
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            max_emb, max_value, static_cast<int64_t>(c10::elementSize(dtype))};
+        const int64_t tiles = (num_total + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        const auto launch_joint = [&](auto gated) {
+          lookup_cache_and_backing_rows<decltype(gated)::value><<<tiles * 9, BLOCK_SIZE, 0, stream>>>(
+              table, table_bucket_offsets_ptr, ovf_table, ovf_output_offsets_ptr,
+              backing, offsets.data_ptr<int64_t>(), keys_ptr, num_total, cache,
+              founds_ptr, indices_ptr, values, joint->addresses.data_ptr<int64_t>());
+        };
+        if (joint->gated) launch_joint(std::true_type{});
+        else launch_joint(std::false_type{});
+        return;
+      }
+    }
     DISPATCH_SCORE_POLICY(policy_type, PolicyTypeV, [&] {
-      table_lookup_kernel<Table, probe_group, PolicyTypeV, true, CachePrefetch>
-          <<<(num_total + keys_per_block - 1) / keys_per_block,
-             BLOCK_SIZE, 0, stream>>>(
-              table, table_bucket_offsets_ptr, num_total, keys_ptr,
-              table_ids_ptr, founds_ptr, indices_ptr, score_input_ptr,
-              score_output_ptr, ovf_table, ovf_output_offsets_ptr,
-              num_valid_ptr, cache);
+      const auto launch = [&](auto lanes) {
+        constexpr int group = decltype(lanes)::value;
+        constexpr int keys_per_block = BLOCK_SIZE / group;
+        table_lookup_kernel<Table, group, PolicyTypeV, true, CachePrefetch>
+            <<<(num_total + keys_per_block - 1) / keys_per_block,
+               BLOCK_SIZE, 0, stream>>>(
+                table, table_bucket_offsets_ptr, num_total, keys_ptr,
+                table_ids_ptr, founds_ptr, indices_ptr, score_input_ptr,
+                score_output_ptr, ovf_table, ovf_output_offsets_ptr,
+                num_valid_ptr, cache);
+      };
+      if constexpr (CachePrefetch) {
+        // Four independent probes per warp increase the number of outstanding
+        // bucket reads. Keep the full warp for short and nonstandard batches.
+        if (bucket_capacity == 1024 && ovf_bucket_capacity == 3072 && num_total >= 4096)
+          launch(std::integral_constant<int, 8>{});
+        else
+          launch(std::integral_constant<int, 32>{});
+      } else {
+        launch(std::integral_constant<int, 1>{});
+      }
     });
   });
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
@@ -250,6 +285,19 @@ lookup_in_cache(at::Tensor keys, at::Tensor key_table_offsets,
                 std::optional<at::Tensor> table_global_capacities,
                 const std::optional<at::Tensor> &num_valid,
                 std::optional<int64_t> host_num_valid) {
+  return lookup_cache_rows(keys, key_table_offsets,
+      {table_storage, table_bucket_offsets, bucket_capacity, counter, ovf_storage,
+       ovf_bucket_capacity, ovf_output_offsets, num_scores, table_global_capacities},
+      {score_input, policy_type}, num_valid, host_num_valid, nullptr);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> lookup_cache_rows(
+    at::Tensor keys, at::Tensor key_table_offsets, const CacheLookupMap &map,
+    const CacheScoreArg &score, const CacheOptionalTensor &num_valid,
+    std::optional<int64_t> host_num_valid, const JointBackingLookup *joint) {
+  const auto &[table_storage, table_bucket_offsets, bucket_capacity, counter, ovf_storage,
+               ovf_bucket_capacity, ovf_output_offsets, num_scores, table_global_capacities] = map;
+  const auto &[score_input, policy_type] = score;
   TORCH_CHECK(keys.is_cuda(), "lookup_in_cache expects CUDA keys");
   const c10::cuda::CUDAGuard guard(keys.device());
   auto check_vector = [&](const at::Tensor &t, const char *name,
@@ -324,11 +372,20 @@ lookup_in_cache(at::Tensor keys, at::Tensor key_table_offsets,
     CacheLookupRows cache{key_table_offsets.data_ptr<int64_t>(),
                           static_cast<int>(tables), table_ids.data_ptr<int64_t>(),
                           counter.data_ptr<int32_t>()};
+    if (joint && joint->gated && joint->sizes) {
+      const auto &[sizes, overflow_sizes] = *joint->sizes;
+      check_vector(sizes, "cache bucket sizes", at::kInt);
+      check_vector(overflow_sizes, "cache overflow sizes", at::kInt);
+      TORCH_CHECK(sizes.numel() == main_slots / bucket_capacity && overflow_sizes.numel() == tables,
+                  "expected one occupancy count per main and overflow bucket");
+      cache.sizes = sizes.data_ptr<int>();
+      cache.overflow_sizes = overflow_sizes.data_ptr<int>();
+    }
     table_lookup_with_overflow_single_score<true>(
         table_storage, table_bucket_offsets, bucket_capacity, keys, {},
         score_input, policy_type, {}, miss, slots, ovf_storage,
         ovf_bucket_capacity, ovf_output_offsets, num_scores, global_caps,
-        host_n, device_n, cache);
+        host_n, device_n, cache, joint);
   }
   return {miss, slots, table_ids};
 }

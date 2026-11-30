@@ -132,7 +132,7 @@ __global__ void multi_to_one_reduce_kernel1_no_vec(
       if (threadIdx.x < max_vec_length)
         tmp_dst[threadIdx.x] = (grad_t)accum;
       if (threadIdx.x == 0) {
-        partial_unique_ids[blockIdx.x] = num_vec + 1;
+        partial_unique_ids[blockIdx.x] = static_cast<index_t>(-1);
       }
     } else {
       accum_t *tmp_partial_ptr = partial_buffer + blockIdx.x * max_vec_length;
@@ -150,7 +150,7 @@ template <typename grad_t,  // element type of the gradients.
           typename accum_t, // element type of accumulator.
           typename index_t, int kWarpSize = 32>
 __global__ void multi_to_one_reduce_kernel2_no_vec(
-    int64_t partial_num_vec, int64_t num_vec, int local_sample_num,
+    int64_t partial_num_vec, int local_sample_num,
     const accum_t *__restrict__ partial_buffer,
     const index_t *__restrict__ partial_unique_ids,
     grad_t *__restrict__ out_grads, int vec_length) {
@@ -173,7 +173,8 @@ __global__ void multi_to_one_reduce_kernel2_no_vec(
   for (int sp = 0; sp < local_sample_num; ++sp) {
 
     tmp_dst_id = partial_unique_ids[global_index];
-    if_accum = tmp_dst_id < num_vec;
+    // A live destination can exceed the occurrence count in a padded ID space.
+    if_accum = tmp_dst_id != static_cast<index_t>(-1);
     if (if_accum) {
       const accum_t *tmp_src = partial_buffer + global_index * vec_length;
       if (threadIdx.x < vec_length)
@@ -319,7 +320,7 @@ __global__ void multi_to_one_reduce_kernel1_vec4(
         accum[i].reset();
       }
       if (lane_id == 0) {
-        partial_unique_ids[blockIdx.x * warp_num + warp_id] = num_vec + 1;
+        partial_unique_ids[blockIdx.x * warp_num + warp_id] = static_cast<index_t>(-1);
       }
     } else {
       for (int i = 0; i < kMaxElemPerThread &&
@@ -345,8 +346,7 @@ template <typename grad_t,  // element type of the gradients.
           typename accum_t, // element type of accumulator.
           typename index_t, int kMaxElemPerThread, int kWarpSize = 32>
 __global__ void
-multi_to_one_reduce_kernel2(int64_t partial_num_vec, int64_t num_vec,
-                            int local_sample_num,
+multi_to_one_reduce_kernel2(int64_t partial_num_vec, int local_sample_num,
                             const accum_t *__restrict__ partial_buffer,
                             const index_t *__restrict__ partial_unique_ids,
                             grad_t *__restrict__ out_grads, int vec_length) {
@@ -369,7 +369,8 @@ multi_to_one_reduce_kernel2(int64_t partial_num_vec, int64_t num_vec,
   bool if_accum = false;
   for (int sp = 0; sp < local_sample_num; ++sp) {
     tmp_dst_id = partial_unique_ids[global_index];
-    if_accum = tmp_dst_id < num_vec;
+    // A live destination can exceed the occurrence count in a padded ID space.
+    if_accum = tmp_dst_id != static_cast<index_t>(-1);
     if (if_accum) {
       const accum_t *tmp_src = partial_buffer + global_index * vec_length;
       for (int i = 0; i < kMaxElemPerThread &&
@@ -517,7 +518,7 @@ void multi_to_one_reduce(int64_t n, int64_t len_vec, const at::Tensor &in_grads,
         second_local_sample = 8;
       multi_to_one_reduce_kernel2<grad_t, accum_t, index_t, 1, kWarpSize>
           <<<second_grid_size, block_size, 0, stream>>>(
-              second_stage_key_num, n, second_local_sample, p_partial,
+              second_stage_key_num, second_local_sample, p_partial,
               p_partial_ids, p_out, len_vec);
     } else if (len_vec <= 256) {
       // Stage 1
@@ -544,7 +545,7 @@ void multi_to_one_reduce(int64_t n, int64_t len_vec, const at::Tensor &in_grads,
         second_local_sample = 8;
       multi_to_one_reduce_kernel2<grad_t, accum_t, index_t, 2, kWarpSize>
           <<<second_grid_size, block_size, 0, stream>>>(
-              second_stage_key_num, n, second_local_sample, p_partial,
+              second_stage_key_num, second_local_sample, p_partial,
               p_partial_ids, p_out, len_vec);
     } else {
       throw std::runtime_error("DynamicEmb aligned wgrad reduce does not "
@@ -575,7 +576,7 @@ void multi_to_one_reduce(int64_t n, int64_t len_vec, const at::Tensor &in_grads,
       int second_local_sample = kWarpSize;
       multi_to_one_reduce_kernel2_no_vec<grad_t, accum_t, index_t, kWarpSize>
           <<<second_grid_size, block_size_unaligned, 0, stream>>>(
-              second_stage_key_num, n, second_local_sample, p_partial,
+              second_stage_key_num, second_local_sample, p_partial,
               p_partial_ids, p_out, len_vec);
       DEMB_CUDA_KERNEL_LAUNCH_CHECK();
     } else {

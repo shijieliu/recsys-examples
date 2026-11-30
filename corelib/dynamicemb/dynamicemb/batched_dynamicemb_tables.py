@@ -37,7 +37,8 @@ from dynamicemb.batched_dynamicemb_function import (
     OutputAlloc,
     PrefetchState,
     StorageMode,
-    dynamicemb_eval_forward,
+    dynamicemb_eval_pooled_forward,
+    dynamicemb_eval_sequence_forward,
     dynamicemb_prefetch,
     refresh_slots_after_rehash,
     release_slot_pins,
@@ -66,7 +67,11 @@ from dynamicemb.dynamicemb_config import (
     score_strategy_has_timestamp_column,
     warning_for_cstm_score,
 )
-from dynamicemb.initializer import MultiTableInitializer, fp8_out_of_range_risk
+from dynamicemb.initializer import (
+    ConstantInitializer,
+    MultiTableInitializer,
+    fp8_out_of_range_risk,
+)
 from dynamicemb.key_ownership import OwnershipRule
 from dynamicemb.key_value_table import (
     ERASE_CHUNK_SLOTS,
@@ -102,7 +107,7 @@ from dynamicemb.utils import (
     FP8_STORAGE_DTYPE,
     checkpoint_dtype,
 )
-from dynamicemb_extensions import device_timestamp
+from dynamicemb_extensions import device_timestamp, get_table_range
 from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
     BoundsCheckMode,
     CounterBasedRegularizationDefinition,
@@ -110,6 +115,9 @@ from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
     WeightDecayMode,
 )
 from torch import Tensor, nn  # usort:skip
+
+
+from dynamicemb.host_adam_snapshot import HostAdamSnapshots, guard_host_adam_call
 
 
 class StorageLayout(Enum):
@@ -871,6 +879,23 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             self._storage = DynamicEmbStorage(self._dynamicemb_options, self._optimizer)
             self._storage_layout = StorageLayout.HBM_ONLY
 
+        self._host_adam_snapshots = None
+        if (
+            self._storage_layout == StorageLayout.HOST_ONLY
+            and self._optimizer_type == EmbOptimType.ADAM
+            and self._storage._state.uniform_value_shape
+            and self._storage._state.emb_dtype == torch.float32
+            and self._storage._state.emb_dim == 128
+            and self._storage._state.value_dim == 384
+            and self.output_dtype == torch.float32
+            and self.pooling_mode == DynamicEmbPoolingMode.NONE
+            and all(o.score_strategy == DynamicEmbScoreStrategy.TIMESTAMP for o in self._dynamicemb_options)
+            and all(o.evicted_item_mode == EvictedItemMode.DISCARD for o in self._dynamicemb_options)
+            and not self._storage.can_expand()
+        ):
+            self._host_adam_snapshots = HostAdamSnapshots(self.device_id)
+            self._storage._host_adam_snapshots = self._host_adam_snapshots
+
         _print_memory_consume(
             self._table_names,
             self._storage,
@@ -909,6 +934,13 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             [option.eval_initializer_args for option in self._dynamicemb_options],
             device,
         )
+        if (
+            type(self._eval_initializer) is ConstantInitializer
+            and type(self._storage) in (DynamicEmbStorage, HybridStorage)
+        ):
+            self._eval_initializer.prepare_eval_rows(
+                device, self._storage.embedding_dtype(), self._storage.max_embedding_dim()
+            )
 
     def _create_admitter(self) -> None:
         """Turn the tables' admission configurations into the one this runs.
@@ -1124,6 +1156,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
 
     @property
     def tables(self) -> Storage:
+        if self._host_adam_snapshots is not None:
+            self._host_adam_snapshots.disable()
         return self._storage
 
     @property
@@ -1147,6 +1181,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
     def enable_prefetch(self, value: bool):
         self._enable_prefetch = value
 
+    @guard_host_adam_call
     def forward(
         self,
         indices: Tensor,
@@ -1177,19 +1212,6 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         ), "feature_batch_size must be divisible by feature_num"
         batch_size = (
             feature_batch_size // self.feature_num if self.feature_num > 0 else 0
-        )
-        # Built per call because batch_size comes from the input; see
-        # dynamicemb/lookup_layout.py for what the fields mean.
-        layout = EmbeddingLayout(
-            pooling_mode=self.pooling_mode,
-            batch_size=batch_size,
-            feature_num=self.feature_num,
-            num_keys=indices.numel(),
-            total_D=self.total_D,
-            max_D=self.max_D,
-            common_D=self.common_D,
-            D_offsets=self.D_offsets_t,
-            feature_dims_vec4=self.feature_dims_vec4,
         )
         if pooling_weights is not None:
             if frequency_counters is not None:
@@ -1247,19 +1269,56 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             if isinstance(self._storage, (DynamicEmbStorage, HybridStorage)):
                 self._storage.training = False
                 self._storage.set_score(fused_score)
-            return dynamicemb_eval_forward(
+            if self.pooling_mode == DynamicEmbPoolingMode.NONE:
+                if self.common_D is None or self.D_offsets_t is not None:
+                    raise ValueError("sequence lookup requires a uniform embedding dimension")
+                if (
+                    batch_size > 0
+                    and len(self.table_offsets_in_feature) == self.feature_num + 1
+                ):
+                    # One table starts at every feature. The jagged offsets already
+                    # contain every table boundary, separated by batch_size entries.
+                    table_ranges = offsets[::batch_size]
+                else:
+                    table_ranges = get_table_range(offsets, self.feature_offsets)
+                return dynamicemb_eval_sequence_forward(
+                    indices,
+                    self._cache,
+                    self._storage,
+                    table_ranges,
+                    self.output_dtype,
+                    self._eval_initializer,
+                    self.common_D,
+                    self.output_alloc,
+                )
+
+        # Built per call because batch_size comes from the input; see
+        # dynamicemb/lookup_layout.py for what the fields mean.
+        layout = EmbeddingLayout(
+            pooling_mode=self.pooling_mode,
+            batch_size=batch_size,
+            feature_num=self.feature_num,
+            num_keys=indices.numel(),
+            total_D=self.total_D,
+            max_D=self.max_D,
+            common_D=self.common_D,
+            D_offsets=self.D_offsets_t,
+            feature_dims_vec4=self.feature_dims_vec4,
+        )
+        if not self.training:
+            table_ranges = get_table_range(offsets, self.feature_offsets)
+            return dynamicemb_eval_pooled_forward(
                 indices,
                 offsets,
                 self._cache,
                 self._storage,
-                self.feature_offsets,
+                table_ranges,
                 self.output_dtype,
                 self._eval_initializer,
                 layout,
                 self._evict_strategy,
                 frequency_counters,
                 pooling_weights,
-                self.output_alloc,
             )
 
         if any([not o.training for o in self._dynamicemb_options]):
@@ -1267,12 +1326,42 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 "BatchedDynamicEmbeddingTables does not support training when some tables are in eval mode."
             )
 
-        if not self._prefetch_states:
-            self.prefetch(
-                indices, offsets, frequency_counters=frequency_counters, scores=scores
-            )
+        immediate = not self._prefetch_states
+        if immediate:
+            prefetch = self.prefetch
+            if (
+                getattr(prefetch, "__func__", None) is BatchedDynamicEmbeddingTablesV2._default_prefetch
+                and self._storage_layout == StorageLayout.CACHING
+                and self._optimizer_type in (EmbOptimType.SGD, EmbOptimType.EXACT_SGD, EmbOptimType.ADAM)
+                and self.output_alloc is None
+                and not layout.is_pooling
+                and layout.common_D == 128
+                and self.output_dtype == self._cache._state.emb_dtype == torch.float32
+                and self._cache._state.uniform_value_shape
+                and self._cache._state.value_dim in (128, 384)
+                and self._admitter is None
+                and indices.numel() >= 32768
+            ):
+                # Only a direct call to base prefetch can snapshot current weights.
+                # A prefetch override or a queued batch can update them before forward.
+                self._prefetch(indices, offsets, None, frequency_counters, scores, True)
+            else:
+                prefetch(indices, offsets, frequency_counters=frequency_counters, scores=scores)
         prefetch_state = self._prefetch_states.popleft()
-        prefetch_state.record_stream(torch.cuda.current_stream())
+        try:
+            if (
+                immediate
+                and prefetch_state.storage_mode == StorageMode.HBM_DIRECT
+                and not layout.is_pooling
+                and self.output_alloc is None
+                and prefetch_state.non_admitted is None
+                and self.output_dtype == self._storage._state.emb_dtype
+            ):
+                prefetch_state.gather_sequence(self._storage._state, layout.sequence_shape())
+        finally:
+            # The local state owns its tensors through submission. Record the
+            # consuming stream before releasing them, including on exceptions.
+            prefetch_state.record_stream(torch.cuda.current_stream())
 
         res = DynamicEmbeddingFunction.apply(
             prefetch_state,
@@ -1353,6 +1442,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         """Return ``frequency_counters`` only if this group consumes them."""
         return frequency_counters if self._consumes_frequency_counters else None
 
+    @guard_host_adam_call
     def prefetch(
         self,
         indices: Tensor,
@@ -1361,6 +1451,14 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         batch_size_per_feature_per_rank: Optional[List[List[int]]] = None,
         frequency_counters: Optional[Tensor] = None,
         scores: Optional[Tensor] = None,
+    ) -> None:
+        self._prefetch(indices, offsets, forward_stream, frequency_counters, scores, False)
+
+    _default_prefetch = prefetch
+
+    def _prefetch(
+        self, indices: Tensor, offsets: Tensor, forward_stream: Optional[torch.cuda.Stream],
+        frequency_counters: Optional[Tensor], scores: Optional[Tensor], gather_cache_hits: bool,
     ) -> None:
         self._check_scores(scores, indices)
         if not self.training:
@@ -1407,6 +1505,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 external_storage=self._external_storage,
                 scores=scores,
                 table_gate=self._table_gate,
+                gather_cache_hits=gather_cache_hits,
             )
         )
         self._update_score()
@@ -1620,6 +1719,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             stream,
         )
 
+    @guard_host_adam_call
     def fill_tables(
         self,
         load_factor: float = 0.95,
@@ -1876,6 +1976,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
             counter_table.dump(counter_key_path, counter_frequency_path, table_id)
 
+    @guard_host_adam_call
     def load(
         self,
         save_dir: str,
@@ -2310,6 +2411,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 return f"{name} mismatch (source {src} vs target {dst})"
         return None
 
+    @guard_host_adam_call
     def replay_increment(
         self,
         delta: "DeltaDumpResult",

@@ -17,10 +17,12 @@ import os
 import random
 from typing import List
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 import torchrec
+from dynamicemb.key_ownership import murmur3_fmix64
 from dynamicemb.scored_hashtable import ScoreArg, ScoreSpec, get_scored_table
 from dynamicemb_extensions import (
     InsertResult,
@@ -1142,6 +1144,43 @@ def _nv(n):
     return torch.tensor([-7, n, -7], dtype=torch.int64, device="cuda")[1:2]
 
 
+@pytest.mark.parametrize("dtype", [torch.int64, torch.uint64])
+@pytest.mark.parametrize("width", [128, 1024])
+@pytest.mark.parametrize("offset", [0, 8])
+def test_insert_probe_raw_bucket_alignment(dtype, width, offset):
+    table = get_scored_table([width], bucket_capacity=width, key_type=dtype)
+    # Put every key's home in the final digest block so a second probe wraps.
+    candidates = np.arange(8192, dtype=np.uint64)
+    if dtype == torch.uint64:
+        candidates += np.uint64(1 << 63)
+    homes = murmur3_fmix64(candidates) % np.uint64(width)
+    keys = torch.from_numpy(candidates[homes >= width - 16][:21]).cuda().view(dtype)
+    tids = torch.zeros(keys.numel(), dtype=torch.int64, device=keys.device)
+    score = ScoreArg("timestamp", None, ScorePolicy.CONST)
+    slots = table.insert(keys[:20], tids[:20], score)
+    wrapped = (slots < 4).nonzero().flatten()
+    assert wrapped.numel() == 4
+
+    storage = table.table_storage_
+    guarded = storage.new_full((offset + storage.numel() + 16,), 0xA5)
+    table.table_storage_ = guarded.narrow(0, offset, storage.numel())
+    table.table_storage_.copy_(storage)
+    assert table.table_storage_.data_ptr() % 16 == offset
+
+    # Query a wrapped resident, then a new key, with a poisoned capacity tail.
+    idx = int(wrapped[0])
+    request = torch.cat([keys[idx : idx + 1], keys[20:21], keys[:1]])
+    tids[2] = 1 << 50
+    out = table.insert(request, tids[:3], score, num_valid=_nv(2))
+    assert out[0] == slots[idx]
+    assert 0 <= out[1] < width and (out[1] != slots).all()
+    stored_keys = table.table_storage_[: width * 8].view(torch.int64)
+    assert stored_keys[out[1]] == keys[20].view(torch.int64)
+    assert int(table.bucket_sizes.sum()) == 21
+    assert (guarded[:offset] == 0xA5).all()
+    assert (guarded[offset + storage.numel() :] == 0xA5).all()
+
+
 def _unset(m, dtype=torch.uint8, value=UNSET):
     return torch.full((m,), value, dtype=dtype, device="cuda")
 
@@ -1311,6 +1350,34 @@ def _check_insert(size, n, use_rows, policy):
         assert a.num_rows(0) == n
 
 
+@pytest.mark.parametrize("offset", [0, 8])
+@pytest.mark.parametrize("policy", [ScorePolicy.ASSIGN, ScorePolicy.LRU_LFU])
+def test_evict_from_raw_bucket_preserves_minimum_score(offset, policy):
+    width = 128
+    spec = ScoreSpec("score", policy)
+    table = get_scored_table([width], bucket_capacity=width, score_specs=[spec])
+    keys = torch.arange(1, width + 1, device="cuda")
+    ids = torch.zeros_like(keys)
+    scores = ScoreArg("score", torch.ones_like(keys, dtype=torch.uint64), ScorePolicy.ASSIGN)
+    table.insert(keys, ids, scores)
+
+    raw = table.table_storage_
+    owner = raw.new_full((offset + raw.numel() + 16,), 0xA5)
+    table.table_storage_ = owner.narrow(0, offset, raw.numel())
+    table.table_storage_.copy_(raw)
+    # Keys and tags occupy the first nine bytes per slot. Both the scalar
+    # policy and the two-word comparator should evict the same unique minimum.
+    words = table.table_storage_[width * 9:].view(torch.int64).reshape(width, -1)
+    words.fill_(500)
+    victim = 55
+    words[victim, -1] = 1
+    incoming = keys.new_tensor([99999])
+    score = ScoreArg("score", torch.full_like(incoming, 900, dtype=torch.uint64), ScorePolicy.ASSIGN)
+    slot = table.insert(incoming, ids[:1], score)
+    assert slot.item() == victim
+    assert table.table_storage_[:width * 8].view(torch.int64)[victim].item() == incoming.item()
+    assert (owner[:offset] == 0xA5).all() and (owner[-16:] == 0xA5).all()
+
 @pytest.mark.parametrize(
     "n, use_rows, policy",
     [(n, rows, ASSIGN) for n in COUNTS for rows in (False, True)]
@@ -1433,6 +1500,110 @@ def test_lookup_in_cache_matches_lookup_and_pin(host_n, device_n, policy, n):
     torch.testing.assert_close(table_ids[:n], ids[:n])
     for tensor, expected in zip(state, expected_state):
         torch.testing.assert_close(tensor, expected)
+
+
+def test_cache_training_subgroups_match_scored_lookup_across_table_boundaries():
+    table = get_scored_table([4096, 1024, 4096], bucket_capacity=1024, enable_overflow=True,
+                             score_specs=[ScoreSpec(name="score", policy=ScorePolicy.ACCUMULATE)])
+    n = 8189
+    keys = torch.arange(n + 5, device="cuda", dtype=torch.long)
+    ids = (keys >= 4093).long() * 2
+    scores = (keys % 13) + 1
+    # Neighboring keys take different probe paths, including across the
+    # unaligned boundary between the first and last nonempty segments.
+    held = keys % 5 < 3
+    table.insert(keys[held], ids[held], _arg(scores[held]))
+    state = (table.table_storage_, table.overflow_table_storage_, table._ref_counter)
+    initial = [tensor.clone() for tensor in state]
+    score = _arg(scores[:n], ScorePolicy.ACCUMULATE)
+    _, hits, expected = table.lookup_with_overflow(keys[:n], ids[:n], score)
+    table.increment_counter(expected, ids[:n])
+    updated = [tensor.clone() for tensor in state]
+    for tensor, saved in zip(state, initial):
+        tensor.copy_(saved)
+    missed, slots, tids = lookup_in_cache(
+        keys, keys.new_tensor([0, 4093, 4093, len(keys)]),
+        table.table_storage_, table.table_bucket_offsets_, 1024,
+        table._ref_counter, table.overflow_table_storage_, table.overflow_bucket_capacity_,
+        table.overflow_output_offsets_, scores, ScorePolicy.ACCUMULATE,
+        num_scores=table.num_scores_, num_valid=keys.new_tensor([n]), host_num_valid=n + 2,
+    )
+    assert torch.equal(slots[:n], expected) and torch.equal(missed[:n], ~hits)
+    assert torch.equal(tids[:n], ids[:n])
+    for tensor, reference in zip(state, updated):
+        assert torch.equal(tensor, reference)
+
+
+@pytest.mark.parametrize("early_empty,overflow", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("empty_tag,second_wave", [(False, False), (False, True), (True, True)])
+@pytest.mark.parametrize("policy", [ScorePolicy.CONST, ScorePolicy.ASSIGN, ScorePolicy.ACCUMULATE])
+@pytest.mark.parametrize("capacity,byte_offset", [(5, 0), (4097, 0), (4097, 8)])
+def test_cache_lookup_packed_probe_order(early_empty, overflow, empty_tag, second_wave, policy,
+                                        capacity, byte_offset):
+    from dynamicemb.key_ownership import murmur3_fmix64
+
+    def digest(key):
+        return (int(murmur3_fmix64(key)) >> 32) & 255
+
+    # Start at the last digest vector. A false tag match precedes the
+    # wraparound. Either an empty earlier word stops the main probe, or a
+    # matching key wins over the empty slot within its own four-slot word.
+    target = next(
+        k for k in range(1, 1_000_000)
+        if int(murmur3_fmix64(k)) & 1008 == 1008
+        and (digest(k) == digest(-1)) == empty_tag and digest(k) != digest(-2)
+    )
+    collision = next(k for k in range(target + 1, target + 100000) if digest(k) == digest(target))
+    table = get_scored_table([1024], bucket_capacity=1024, enable_overflow=True)
+    main = table.table_storage_
+    if byte_offset:
+        storage = main.new_empty(main.numel() + byte_offset)
+        main = storage[byte_offset:].copy_(main)
+    slot = 515 if second_wave else 3
+    contents = [-2] * 1024
+    contents[slot - 3], contents[slot], contents[1008] = -1, target, collision
+    if early_empty:
+        contents[1012] = -1
+    main[:8192].view(torch.int64).copy_(torch.tensor(contents, device="cuda"))
+    main[8192:9216].copy_(torch.tensor([digest(k) for k in contents], device="cuda", dtype=torch.uint8))
+    main_scores = main[9216:17408].view(torch.int64)
+    main_scores.fill_(17)
+
+    cap = table.overflow_bucket_capacity_
+    backing = table.overflow_table_storage_
+    ovf_slot = (int(murmur3_fmix64(target)) & ((1 << 63) - 1)) % cap
+    ovf_scores = backing[9 * cap:17 * cap].view(torch.int64)
+    ovf_scores.fill_(17)
+    if overflow:
+        backing[:8 * cap].view(torch.int64)[ovf_slot] = target
+        backing[8 * cap + ovf_slot] = digest(target)
+
+    # Four adjacent groups take different paths. The large allocation also
+    # exercises the subwarp launch with a short live prefix on the device.
+    keys = torch.full((capacity,), target, device="cuda", dtype=torch.int64)
+    keys[:4] = keys.new_tensor([-1, -2, -3, target])
+    value = None if policy == ScorePolicy.CONST else torch.full_like(keys, 91)
+    miss, slots, tids = lookup_in_cache(
+        keys, keys.new_tensor([0, 4]), main, table.table_bucket_offsets_, 1024,
+        table._ref_counter, backing, cap, table.overflow_output_offsets_,
+        value, policy, num_scores=1, num_valid=keys.new_tensor([4]), host_num_valid=capacity,
+    )
+    expected = slot if not early_empty else 1024 + ovf_slot if overflow else -1
+    assert slots[:4].tolist() == [-1, -1, -1, expected]
+    assert miss[:4].tolist() == [True, True, True, expected < 0]
+    assert tids[:4].tolist() == [0] * 4
+    assert int(table._ref_counter.sum()) == int(expected >= 0)
+    if expected >= 0:
+        assert int(table._ref_counter[expected]) == 1
+    changed = {ScorePolicy.CONST: 17, ScorePolicy.ASSIGN: 91, ScorePolicy.ACCUMULATE: 108}[policy]
+    expected_main = torch.full_like(main_scores, 17)
+    expected_ovf = torch.full_like(ovf_scores, 17)
+    if not early_empty:
+        expected_main[slot] = changed
+    elif overflow:
+        expected_ovf[ovf_slot] = changed
+    torch.testing.assert_close(main_scores, expected_main)
+    torch.testing.assert_close(ovf_scores, expected_ovf)
 
 
 @pytest.mark.parametrize("count, live", [(-3, 0), (CAP + 9, CAP)])

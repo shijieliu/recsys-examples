@@ -798,3 +798,24 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("n,capacity,index_dtype,permuted", [
+    (65535, 1031, torch.int64, True),
+    (65536, 1027, torch.int64, False),
+    (65537, 131075, torch.uint64, True),
+])
+def test_sequence_gradient_sort_source_and_destination(n, capacity, index_dtype, permuted):
+    generator = torch.Generator(device=DEV).manual_seed(51)
+    ids = torch.randint(capacity, (n,), device=DEV, generator=generator)
+    ids[:n // 4] = 0
+    ids[n // 4] = capacity - 1
+    grad_rows = torch.randperm(n, device=DEV, dtype=torch.int32, generator=generator) if permuted else None
+    # Integer-valued gradients make every valid accumulation order exact.
+    grads = torch.randint(-3, 4, (n, 17), device=DEV, generator=generator).float()
+    source = grads[grad_rows.long()] if permuted else grads
+    expected = torch.zeros((capacity, 17), device=DEV).index_add_(0, ids, source)
+    actual = dynamicemb_extensions.reduce_grads(ids.to(index_dtype), grads, capacity, 1, 17, grad_rows=grad_rows)
+    # Only rows reached by the inverse map have defined output.
+    live = torch.unique(ids)
+    assert torch.equal(actual[live], expected[live])

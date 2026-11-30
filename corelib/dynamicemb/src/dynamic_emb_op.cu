@@ -276,14 +276,25 @@ __global__ void
 generate_grad_infos_pooled_kernel(const index_t *__restrict__ offsets,
                                   GradInfo<index_t> *__restrict__ grad_infos,
                                   PooledLayout layout,
-                                  const float *__restrict__ weights) {
+                                  const float *__restrict__ weights,
+                                  const index_t *__restrict__ inverse,
+                                  index_t *__restrict__ sort_ids,
+                                  int64_t capacity, const int64_t *num_input, index_t padding_id) {
   const int num_bags = layout.num_bags();
+  const int64_t live = min(static_cast<int64_t>(offsets[num_bags]), counted_limit(num_input, capacity));
   for (int s = blockIdx.x * blockDim.x + threadIdx.x; s < num_bags;
        s += gridDim.x * blockDim.x) {
     const index_t row = static_cast<index_t>(layout.output_index_of_input(s));
-    for (index_t j = offsets[s]; j < offsets[s + 1]; ++j) {
+    const index_t end = min(offsets[s + 1], static_cast<index_t>(live));
+    for (index_t j = offsets[s]; j < end; ++j) {
       grad_infos[j] = GradInfo<index_t>{row, weights ? weights[j] : 1.0f};
+      sort_ids[j] = inverse[j];
     }
+  }
+  for (int64_t j = live + int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       j < capacity; j += int64_t(gridDim.x) * blockDim.x) {
+    sort_ids[j] = padding_id;
+    grad_infos[j] = {0, 0.0f};
   }
 }
 
@@ -294,10 +305,14 @@ template <typename index_t>
 __global__ void
 generate_grad_infos_sequence_kernel(int64_t num_keys,
                                     const int32_t *__restrict__ grad_rows,
-                                    GradInfo<index_t> *__restrict__ grad_infos) {
+                                    GradInfo<index_t> *__restrict__ grad_infos,
+                                    const index_t *__restrict__ inverse, index_t *sort_ids,
+                                    const int64_t *num_input, index_t padding_id) {
+  const int64_t live = counted_limit(num_input, num_keys);
   for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; i < num_keys;
        i += (int64_t)gridDim.x * blockDim.x) {
-    const int64_t row = grad_rows != nullptr ? grad_rows[i] : i;
+    if (sort_ids) sort_ids[i] = i < live ? inverse[i] : padding_id;
+    const int64_t row = i >= live ? 0 : (grad_rows ? grad_rows[i] : i);
     grad_infos[i] = GradInfo<index_t>{static_cast<index_t>(row), 1.0f};
   }
 }
@@ -488,6 +503,34 @@ void reset_ftrl_states(at::Tensor dst,
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// A sequence gradient has unit weight. Keep only the source row and unique
+// id in the radix worklist. Sorting the high bits preserves occurrence order.
+template <typename IndexT>
+__global__ void pack_sequence_gradient_rows(
+    const IndexT *inverse, const int32_t *grad_rows, uint64_t *order, int64_t n,
+    const int64_t *num_input, uint32_t padding_id) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) {
+    if (i < counted_limit(num_input, n)) {
+      const uint32_t row = grad_rows ? grad_rows[i] : i;
+      order[i] = (uint64_t(inverse[i]) << 32) | row;
+    } else {
+      order[i] = uint64_t(padding_id) << 32;
+    }
+  }
+}
+
+template <typename IndexT>
+__global__ void unpack_sequence_gradient_rows(
+    const uint64_t *order, IndexT *ids, GradInfo<IndexT> *infos, int64_t n) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) {
+    const uint64_t packed = order[i];
+    ids[i] = packed >> 32;
+    infos[i] = {static_cast<IndexT>(uint32_t(packed)), 1.0f};
+  }
+}
+
 at::Tensor
 reduce_grads_impl(at::Tensor inverse_index, at::Tensor grads, int64_t num_unique,
              int batch_size, int64_t out_dim,
@@ -497,7 +540,8 @@ reduce_grads_impl(at::Tensor inverse_index, at::Tensor grads, int64_t num_unique
 	     const std::optional<at::Tensor> &weights = std::nullopt,
              bool feature_dims_vec4 = false,
              const std::optional<at::Tensor> &grad_rows = std::nullopt,
-             const SgdCacheTarget *cache_sgd = nullptr) {
+             const SgdCacheTarget *cache_sgd = nullptr,
+             const std::optional<at::Tensor> &num_input = std::nullopt) {
   // Pooled (offsets present): grads is [B, total_D], numbered in the output's
   // order, while offsets numbers bags in the input's.  grad_infos bridges the
   // two -- one entry per key, holding the grads row that key's gradient comes
@@ -532,13 +576,19 @@ reduce_grads_impl(at::Tensor inverse_index, at::Tensor grads, int64_t num_unique
   // keys, every row's gradient is genuinely zero, and handing back
   // uninitialized memory would feed garbage straight into the optimizer.
   // Mirrors the early return in gather_embedding_pooled.
-  if (num_keys <= 0 || num_unique <= 0) {
+  if (num_keys <= 0 || num_unique <= 0 || grads.numel() == 0) {
     return cache_sgd ? at::Tensor{} : at::zeros({num_unique, out_dim}, grads.options());
   }
 
   // num_unique may be a capacity: the rows that no key maps to stay undefined.
+  // CUB sorts the host capacity. Padded occurrences sort together into a
+  // row that the optimizer never sees. Its source gradient is always row 0.
+  const auto *device_input = counted_num_valid_ptr(num_input, device_);
+  const bool bounded = offsets.has_value() || device_input;
+  const int64_t padding_id = num_unique;
+  const int64_t output_rows = num_unique + static_cast<int>(bounded);
   at::Tensor unique_grads;
-  if (!cache_sgd) unique_grads = at::empty({num_unique, out_dim}, grads.options());
+  if (!cache_sgd) unique_grads = at::empty({output_rows, out_dim}, grads.options());
 
   TORCH_CHECK(!grad_rows.has_value() ||
                   (!offsets.has_value() && grad_rows->is_cuda() &&
@@ -622,17 +672,47 @@ reduce_grads_impl(at::Tensor inverse_index, at::Tensor grads, int64_t num_unique
   // integer pair.  Everything downstream of it is typed on index_t, hence the
   // single dispatch covering the build, the sort and the reduce.
   int end_bit =
-      (num_unique > 1)
-          ? (64 - __builtin_clzll(static_cast<uint64_t>(num_unique - 1)))
+      (output_rows > 1)
+          ? (64 - __builtin_clzll(static_cast<uint64_t>(output_rows - 1)))
           : 1;
   DISPATCH_INTEGER_DATATYPE_FUNCTION(index_dtype, index_t, [&] {
     using Info = dyn_emb::GradInfo<index_t>;
+
+    if (!offs_opt && !cache_sgd && num_keys >= 65536 &&
+        num_keys <= INT32_MAX && num_unique <= INT32_MAX && grads.size(0) <= INT32_MAX) {
+      const int grid = (num_keys + kBlockSize - 1) / kBlockSize;
+      auto keys = at::empty_like(inverse_index);
+      auto order = at::empty_like(inverse_index);
+      auto *in = reinterpret_cast<uint64_t *>(keys.data_ptr());
+      auto *out = reinterpret_cast<uint64_t *>(order.data_ptr());
+      pack_sequence_gradient_rows<<<grid, kBlockSize, 0, stream>>>(
+          get_pointer<const index_t>(inverse_index), d_grad_rows, in, num_keys, device_input, padding_id);
+      DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+      size_t bytes = 0;
+      auto sort = [&](void *tmp) {
+        return cub::DeviceRadixSort::SortKeys(tmp, bytes, in, out, num_keys, 32, 32 + end_bit, stream);
+      };
+      C10_CUDA_CHECK(sort(nullptr));
+      auto tmp = at::empty({static_cast<int64_t>(bytes)}, keys.options().dtype(at::kByte));
+      C10_CUDA_CHECK(sort(tmp.data_ptr()));
+      // Reuse the original packed input allocation for the sorted unique IDs.
+      auto infos = at::empty({int64_t(num_keys * sizeof(Info))}, keys.options().dtype(at::kByte));
+      unpack_sequence_gradient_rows<<<grid, kBlockSize, 0, stream>>>(
+          out, get_pointer<index_t>(keys), get_pointer<Info>(infos), num_keys);
+      DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+      LocalReduce<index_t> reduce(device_, num_keys, out_dim, DataType::Float32);
+      reduce.local_reduce(grads, unique_grads, infos, keys, stream);
+      return;
+    }
 
     // --- Generate grad_infos ---
     at::Tensor grad_infos =
         at::empty({static_cast<int64_t>(num_keys * sizeof(Info))},
                   at::TensorOptions().dtype(at::kByte).device(device_));
     auto *d_grad_infos = get_pointer<Info>(grad_infos);
+    auto sort_ids = bounded ? at::empty_like(inverse_index) : inverse_index;
+    const auto *inverse = get_pointer<const index_t>(inverse_index);
+    auto *bounded_ids = bounded ? get_pointer<index_t>(sort_ids) : nullptr;
 
     if (offs_opt.has_value()) {
       // One thread per bag; see the kernel for why this is done up front.
@@ -642,14 +722,16 @@ reduce_grads_impl(at::Tensor inverse_index, at::Tensor grads, int64_t num_unique
       generate_grad_infos_pooled_kernel<index_t>
           <<<slot_grid, kBlockSize, 0, stream>>>(
               get_pointer<const index_t>(offs_opt.value()), d_grad_infos,
-              layout, d_weights);
+              layout, d_weights, inverse, bounded_ids, num_keys, device_input,
+              static_cast<index_t>(padding_id));
     } else {
       int key_grid = static_cast<int>(
           std::min((num_keys + kBlockSize - 1) / kBlockSize,
                    (int64_t)max_grid_size));
       generate_grad_infos_sequence_kernel<index_t>
           <<<key_grid, kBlockSize, 0, stream>>>(num_keys, d_grad_rows,
-                                                d_grad_infos);
+                                                d_grad_infos, inverse, bounded_ids, device_input,
+                                                static_cast<index_t>(padding_id));
     }
     DEMB_CUDA_KERNEL_LAUNCH_CHECK();
 
@@ -660,7 +742,7 @@ reduce_grads_impl(at::Tensor inverse_index, at::Tensor grads, int64_t num_unique
 
     size_t temp_storage_bytes = 0;
     cub::DeviceRadixSort::SortPairs(
-        nullptr, temp_storage_bytes, get_pointer<index_t>(inverse_index),
+        nullptr, temp_storage_bytes, get_pointer<index_t>(sort_ids),
         get_pointer<index_t>(sorted_inverse_index), d_grad_infos,
         get_pointer<Info>(sorted_grad_infos), num_keys, 0, end_bit, stream);
     auto temp_storage =
@@ -668,7 +750,7 @@ reduce_grads_impl(at::Tensor inverse_index, at::Tensor grads, int64_t num_unique
                   at::TensorOptions().dtype(at::kByte).device(device_));
     cub::DeviceRadixSort::SortPairs(
         temp_storage.data_ptr(), temp_storage_bytes,
-        get_pointer<index_t>(inverse_index),
+        get_pointer<index_t>(sort_ids),
         get_pointer<index_t>(sorted_inverse_index), d_grad_infos,
         get_pointer<Info>(sorted_grad_infos), num_keys, 0, end_bit, stream);
 
@@ -709,16 +791,17 @@ reduce_grads_impl(at::Tensor inverse_index, at::Tensor grads, int64_t num_unique
     }
   });
 
-  return unique_grads;
+  return bounded && !cache_sgd ? unique_grads.narrow(0, 0, num_unique) : unique_grads;
 }
 
 at::Tensor reduce_grads(at::Tensor inverse, at::Tensor grads, int64_t capacity,
                         int batch_size, int64_t out_dim, const std::optional<at::Tensor> &offsets,
                         const std::optional<at::Tensor> &D_offsets, PoolingMode mode,
                         int total_D, const std::optional<at::Tensor> &weights,
-                        bool vec4, const std::optional<at::Tensor> &grad_rows) {
+                        bool vec4, const std::optional<at::Tensor> &grad_rows,
+                        const std::optional<at::Tensor> &num_input) {
   return reduce_grads_impl(inverse, grads, capacity, batch_size, out_dim, offsets,
-                           D_offsets, mode, total_D, weights, vec4, grad_rows);
+                           D_offsets, mode, total_D, weights, vec4, grad_rows, nullptr, num_input);
 }
 
 void reduce_pooled_cache_sgd(at::Tensor inverse, at::Tensor grads, at::Tensor offsets,
@@ -763,6 +846,32 @@ void reduce_pooled_cache_sgd(at::Tensor inverse, at::Tensor grads, at::Tensor of
 // nullptr). Output row i takes entry entry_of_row[i] of indices and table_ids
 // (entry i when entry_of_row is nullptr), and lies at row out_row[i] of output
 // (row i when out_row is nullptr).
+// Eight lanes transfer a 128-byte segment at a time. Each warp can service
+// four independent rows, interleaving the four segments of their FP32 vectors.
+__global__ void load_uniform_sequence_128(
+    const int64_t *__restrict__ table_ptrs, int64_t table_stride,
+    const int64_t *__restrict__ rows, const int64_t *__restrict__ table_ids,
+    const int64_t *__restrict__ reverse, const int32_t *__restrict__ out_rows,
+    uint4 *__restrict__ output, int64_t output_stride,
+    int64_t capacity, const int64_t *__restrict__ count) {
+  constexpr int lanes = 8;
+  const int lane = threadIdx.x % lanes;
+  const int64_t i = (static_cast<int64_t>(blockIdx.x) * blockDim.x +
+                     threadIdx.x) / lanes;
+  if (i >= counted_limit(count, capacity)) return;
+  const int64_t entry = reverse[i];
+  const int64_t row = rows[entry];
+  if (row < 0) return;
+  const auto *src = reinterpret_cast<const uint4 *>(table_ptrs[table_ids[entry]]) +
+                    row * table_stride;
+  auto *dst = output + (out_rows ? out_rows[i] : i) * output_stride;
+  uint4 words[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) words[j] = src[j * lanes + lane];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) dst[j * lanes + lane] = words[j];
+}
+
 template <int NumRegions, typename IndexT, typename ValueT>
 __global__ void load_from_flat_table_kernel_vec4(
     int64_t batch, int64_t output_dim, int64_t output_stride,
@@ -987,7 +1096,8 @@ void load_from_flat_table_impl(
     at::Tensor table_emb_dims, int64_t max_emb_dim, bool all_dims_vec4,
     const MaybeTensor &num_valid, std::optional<int64_t> host_num_valid,
     c10::optional<at::Tensor> entry_of_row = c10::nullopt,
-    c10::optional<at::Tensor> out_row = c10::nullopt) {
+    c10::optional<at::Tensor> out_row = c10::nullopt,
+    int64_t uniform_value_dim = 0) {
   const auto *d_num_valid = counted_num_valid_ptr(num_valid, indices.device());
 
   const int64_t capacity = entry_of_row ? entry_of_row->size(0) : indices.size(0);
@@ -1030,6 +1140,24 @@ void load_from_flat_table_impl(
       device_prop.num_sms * (device_prop.max_thread_per_sm / BLOCK_SIZE_VEC);
 
   auto stream = at::cuda::getCurrentCUDAStream().stream();
+
+  if constexpr (NumRegions == 1) {
+    if (entry_of_row_ptr && output_dim == 128 && max_emb_dim == 128 &&
+        uniform_value_dim >= 128 && uniform_value_dim % 4 == 0 &&
+        output.scalar_type() == at::kFloat && indices.scalar_type() == at::kLong &&
+        output.stride(1) == 1 && output_stride % 4 == 0 &&
+        reinterpret_cast<uintptr_t>(output.data_ptr()) % alignof(uint4) == 0) {
+      constexpr int threads = 256;
+      constexpr int rows_per_block = threads / 8;
+      const int blocks = (num_total + rows_per_block - 1) / rows_per_block;
+      load_uniform_sequence_128<<<blocks, threads, 0, stream>>>(
+          table_ptrs.data_ptr<int64_t>(), uniform_value_dim / 4,
+          indices.data_ptr<int64_t>(), table_ids_ptr, entry_of_row_ptr, out_row_ptr,
+          static_cast<uint4 *>(output.data_ptr()), output_stride / 4, num_total, d_num_valid);
+      DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+  }
 
   DISPATCH_VALUE_DATATYPE_FUNCTION(val_type, ValueType, [&] {
     DISPATCH_OFFSET_INT_TYPE(index_type, IndexType, [&] {
@@ -1089,11 +1217,11 @@ void load_from_flat_table_emb(
     int64_t max_emb_dim, bool all_dims_vec4,
     c10::optional<at::Tensor> entry_of_row, c10::optional<at::Tensor> out_row,
     const MaybeTensor &num_valid,
-    std::optional<int64_t> host_num_valid) {
+    std::optional<int64_t> host_num_valid, int64_t uniform_value_dim) {
   load_from_flat_table_impl<1>(
       table_ptrs, indices, get_pointer<int64_t>(table_ids), 0, output,
       table_value_dims, table_emb_dims, max_emb_dim, all_dims_vec4, num_valid, host_num_valid,
-      entry_of_row, out_row);
+      entry_of_row, out_row, uniform_value_dim);
 }
 
 void load_from_flat_table_value(
@@ -1405,7 +1533,8 @@ void bind_dyn_emb_op(py::module &m) {
         py::arg("offsets") = py::none(), py::arg("D_offsets") = py::none(),
         py::arg("pooling_mode") = dyn_emb::PoolingMode::kNone,
         py::arg("total_D") = 0, py::arg("weights") = py::none(),
-        py::arg("feature_dims_vec4") = false, py::arg("grad_rows") = py::none());
+        py::arg("feature_dims_vec4") = false, py::arg("grad_rows") = py::none(),
+        py::arg("num_input") = py::none());
 
   m.def("gather_embedding", &gather_embedding_rows,
         "Gather the live input rows at index into a new capacity-sized tensor.",
@@ -1445,7 +1574,7 @@ void bind_dyn_emb_op(py::module &m) {
         py::arg("table_emb_dims"), py::arg("max_emb_dim"),
         py::arg("all_dims_vec4"), py::arg("entry_of_row") = py::none(),
         py::arg("out_row") = py::none(), py::kw_only(), py::arg("num_valid") = py::none(),
-        py::arg("host_num_valid") = py::none());
+        py::arg("host_num_valid") = py::none(), py::arg("uniform_value_dim") = 0);
 
   m.def("load_from_flat_table_value", &load_from_flat_table_value,
         "Load from flat table: 2-region copy (NumRegions=2, VALUE mode).",

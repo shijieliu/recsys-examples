@@ -94,24 +94,27 @@ struct CacheLookupRows {
   int num_tables;
   int64_t *table_ids;
   int32_t *counter;
+  const int *sizes = nullptr;
+  const int *overflow_sizes = nullptr;
 };
 
 // A full main bucket is a common negative probe during cache churn. Its
 // 32 lanes inspect consecutive groups of four digests and fetch full keys
 // only for matching tags. Overflow uses its original linear key order.
-template <bool Overflow, bool DistinguishEmpty = false, typename Bucket>
+template <bool Overflow, bool DistinguishEmpty = false, int Lanes = 32, typename Bucket>
 __device__ __forceinline__ int64_t cache_warp_find(
     Bucket bucket, typename Bucket::KeyType key, int64_t hash) {
-  constexpr unsigned full = 0xffffffff;
+  static_assert(Lanes == 8 || Lanes == 32);
+  const unsigned mask = (0xffffffffu >> (32 - Lanes)) << ((threadIdx.x & 31) & ~(Lanes - 1));
   constexpr int per_lane = Overflow ? 1 : Bucket::VectorDim;
-  const int lane = threadIdx.x % 32;
+  const int lane = threadIdx.x % Lanes;
   const int64_t cap = bucket.capacity();
   const int64_t home = hash % cap;
   // The scalar main-table probe starts at the aligned digest-load boundary.
   const int64_t start = Overflow ? home : home - home % Bucket::BufferDim;
   const auto digest = Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash));
   const auto empty_digest = Bucket::digest_to_vector(Bucket::empty_digest());
-  for (int64_t base = 0; base < cap; base += 32 * per_lane) {
+  for (int64_t base = 0; base < cap; base += Lanes * per_lane) {
     const int64_t offset = base + lane * per_lane;
     int64_t pos = start + offset;
     if (pos >= cap) pos -= cap;
@@ -140,11 +143,139 @@ __device__ __forceinline__ int64_t cache_warp_find(
     }
     // In a four-byte digest group insertion tests all matching keys before
     // taking an empty slot. Across groups the first hit or empty wins.
-    const unsigned stop = __ballot_sync(full, match >= 0 || empty);
+    const unsigned stop = (__ballot_sync(mask, match >= 0 || empty) & mask);
     if (stop) {
       // Insertion distinguishes an empty probe chain from a full bucket.
       const int64_t result = match >= 0 ? pos + match : (DistinguishEmpty ? -2 : -1);
-      return __shfl_sync(full, static_cast<long long>(result), __ffs(stop) - 1);
+      return __shfl_sync(mask, static_cast<long long>(result), __ffs(stop) - 1);
+    }
+  }
+  return -1;
+}
+
+// Encode the four 4-slot words of a digest vector. For each word, bits 0..3
+// identify candidate keys and bits 4..7 identify possible empty slots. This
+// matches Bucket::probe's order even when the key has the empty-slot digest.
+template <typename Bucket, bool Full = false>
+__device__ __forceinline__ uint32_t pack_probe_candidates(
+    uint4 digests, uint32_t target, uint32_t empty) {
+  using Comparator = typename Bucket::VectorComparator;
+  const uint32_t words[] = {digests.x, digests.y, digests.z, digests.w};
+  uint32_t packed = 0;
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const uint32_t matches = Comparator::compare(words[w], target);
+    const uint32_t vacancies = Full ? 0 : Comparator::compare(words[w], empty);
+    const uint32_t flags = matches | (vacancies << 4);
+    // The four byte weights 1, 2, 4, 8 gather the low and high flags into
+    // separate nibbles in the high byte of the product.
+    packed |= ((flags * 0x01020408u) >> 24) << (w * 8);
+  }
+  return packed;
+}
+
+// Each lane reads 16 adjacent digests. The group may occupy part of a warp,
+// allowing different groups to look up independent keys.
+// Within a group, the earliest lane with a match or empty slot wins.
+template <int Width, int Lanes, bool Full = false, typename Bucket>
+__device__ __forceinline__ int find_packed_cache_slot(
+    Bucket bucket, typename Bucket::KeyType key, int64_t hash) {
+  static_assert((Width == 128 || Width == 1024) && (Lanes == 8 || Lanes == 32));
+  constexpr int vectors_per_bucket = Width / 16;
+  static_assert(vectors_per_bucket % Lanes == 0);
+  const int lane = threadIdx.x & (Lanes - 1);
+  const unsigned mask = (0xffffffffu >> (32 - Lanes)) << ((threadIdx.x & 31) & ~(Lanes - 1));
+  const int start = (hash & (Width - 1)) / 16;
+  const auto *vectors = reinterpret_cast<const uint4 *>(bucket.digests(0));
+  const uint32_t target = Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash));
+  const uint32_t empty = Bucket::digest_to_vector(Bucket::empty_digest());
+#pragma unroll
+  for (int wave = 0; wave < vectors_per_bucket; wave += Lanes) {
+    const int vector = (start + wave + lane) & (vectors_per_bucket - 1);
+    auto flags = pack_probe_candidates<Bucket, Full>(vectors[vector], target, empty);
+    int result = -1;
+    bool stop = false;
+    while (flags) {
+      const int bit = __ffs(flags) - 1;
+      const int slot = vector * 16 + (bit / 8) * 4 + (bit & 3);
+      const auto existing = reinterpret_cast<typename Bucket::AtomicKey *>(bucket.keys(slot))
+                                ->load(cuda::std::memory_order_relaxed);
+      if ((Full || (bit & 4) == 0) && existing == key) {
+        result = slot;
+        stop = true;
+        break;
+      }
+      if (!Full && (bit & 4) && existing == Bucket::empty_key()) {
+        stop = true;
+        break;
+      }
+      flags &= flags - 1;
+    }
+    const unsigned stopped = __ballot_sync(mask, stop) & mask;
+    if (stopped) return __shfl_sync(mask, result, __ffs(stopped) - 1);
+  }
+  return -1;
+}
+
+// Reservation only needs to know whether a full bucket contains the key.
+// Read its two aligned 512-byte halves in physical order. The scalar insert
+// handles the lock and score update if any tag matches the complete key.
+template <typename Bucket>
+__device__ __forceinline__ bool full_cache_bucket_contains(
+    Bucket bucket, typename Bucket::KeyType key, uint64_t hash) {
+  const int lane = threadIdx.x % 32;
+  const auto *tags = reinterpret_cast<const uint4 *>(bucket.digests(0));
+  const uint32_t target = Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash));
+  const auto first = tags[lane], second = tags[lane + 32];
+  const uint32_t low = pack_probe_candidates<Bucket, true>(first, target, 0);
+  const uint32_t high = pack_probe_candidates<Bucket, true>(second, target, 0);
+  uint64_t flags = (uint64_t(high) << 32) | low;
+  bool found = false;
+  while (flags) {
+    const int bit = __ffsll(flags) - 1;
+    // Each half contributes 32 flag bits. Within a half, each flag byte
+    // represents four adjacent key slots in one 32-bit digest word.
+    const int half = bit / 32;
+    const int word = (bit % 32) / 8;
+    const int slot = half * 512 + lane * 16 + word * 4 + bit % 4;
+    auto *candidate = reinterpret_cast<typename Bucket::AtomicKey *>(bucket.keys(slot));
+    if (candidate->load(cuda::memory_order_relaxed) == key) {
+      found = true;
+      break;
+    }
+    flags &= flags - 1;
+  }
+  return __any_sync(0xffffffff, found);
+}
+
+template <int Width, typename Bucket>
+__device__ __forceinline__ int find_packed_slot(
+    Bucket main, typename Bucket::KeyType key, uint64_t hash,
+    const int64_t *bucket_rows) {
+  static_assert(Width == 128 || Width == 1024, "expected a fixed storage bucket width");
+  constexpr int vectors = Width / 16;
+  const uint32_t target = Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash));
+  const uint32_t empty = Bucket::digest_to_vector(Bucket::empty_digest());
+  const auto *digest = reinterpret_cast<const uint4 *>(main.digests(0));
+  const int start = (hash & (Width - 1)) / 16;
+#pragma unroll 1
+  for (int group = 0; group < vectors; group += 2) {
+    const int index = (start + group) & (vectors - 1);
+    const uint4 first = digest[index], second = digest[(index + 1) & (vectors - 1)];
+    uint64_t candidates = (uint64_t{pack_probe_candidates<Bucket>(second, target, empty)} << 32) |
+                          pack_probe_candidates<Bucket>(first, target, empty);
+    // One iteration per possible match or empty slot across 32 digests.
+    while (candidates) {
+      const int bit = __ffsll(candidates) - 1;
+      const int slot = (index * 16 + (bit >> 3) * 4 + (bit & 3)) & (Width - 1);
+      const bool check_empty = bit & 4;
+      auto *candidate = reinterpret_cast<typename Bucket::AtomicKey *>(main.keys(slot));
+      if (bucket_rows && !check_empty)
+        asm volatile("prefetch.global.L2 [%0];" : : "l"(bucket_rows + slot));
+      const auto stored_key = candidate->load(cuda::std::memory_order_relaxed);
+      if (!check_empty && stored_key == key) return slot;
+      if (check_empty && stored_key == Bucket::empty_key()) return -1;
+      candidates &= candidates - 1;
     }
   }
   return -1;
@@ -178,8 +309,9 @@ struct BackingValueLookup {
 
 template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
           bool EnableOverflow = false, bool CachePrefetch = false,
-          bool BackingRows = false>
-__global__ void table_lookup_kernel(
+          bool BackingRows = false, bool SegmentedBacking = false, bool GatedTimestamp = false>
+__device__ __forceinline__ void lookup_table_rows(
+    int64_t block, int64_t blocks,
     Table table, int64_t const *__restrict__ table_bucket_offsets,
     int64_t batch, typename Table::KeyType const *__restrict__ input_keys,
     int64_t const *__restrict__ table_ids, bool *__restrict__ flags,
@@ -189,22 +321,23 @@ __global__ void table_lookup_kernel(
     int64_t const *__restrict__ num_valid, CacheLookupRows cache = {},
     BackingValueLookup values = {}) {
   static_assert(!BackingRows || (!EnableOverflow && !CachePrefetch));
+  static_assert(!GatedTimestamp || PolicyType == ScorePolicyType::GlobalTimer);
 
   using KeyType = typename Table::KeyType;
   using Bucket = typename Table::BucketType;
   using Iter = typename Bucket::Iterator;
 
-  constexpr bool cooperative = CachePrefetch && ProbingGroupSize == 32;
-  constexpr int group = cooperative ? 32 : 1;
+  constexpr bool cooperative = CachePrefetch && ProbingGroupSize > 1;
+  constexpr int group = cooperative ? ProbingGroupSize : 1;
   const bool leader = threadIdx.x % group == 0;
-  auto tid = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / group;
+  auto tid = (block * blockDim.x + threadIdx.x) / group;
   int64_t n = counted_limit(num_valid, batch);
-  if constexpr (CachePrefetch) {
+  if constexpr (CachePrefetch || SegmentedBacking) {
     // The unique buffer can have padding even without a device count.
     n = counted_limit(cache.key_offsets + cache.num_tables, n);
   }
 
-  for (int64_t i = tid; i < n; i += int64_t(gridDim.x) * blockDim.x / group) {
+  for (int64_t i = tid; i < n; i += blocks * blockDim.x / group) {
 
     KeyType key = input_keys[i];
     ScoreType score = ScorePolicy<PolicyType>::get(score_input, i);
@@ -214,15 +347,17 @@ __global__ void table_lookup_kernel(
     int64_t bkt_begin = 0;
     int64_t table_cap = 0;
     int64_t t_id = 0;
-    if constexpr (CachePrefetch) {
+    if constexpr (CachePrefetch || SegmentedBacking) {
       if (cache.num_tables > 1) {
         t_id = binary_search_upper_bound(cache.key_offsets, cache.num_tables, i);
       }
-      if (leader) cache.table_ids[i] = t_id;
+      if constexpr (CachePrefetch) {
+        if (leader) cache.table_ids[i] = t_id;
+      }
     }
     if (Bucket::is_valid(key)) {
       hashcode = Table::hash(key);
-      if constexpr (!CachePrefetch)
+      if constexpr (!CachePrefetch && !SegmentedBacking)
         t_id = table_ids[i];
       table.home_bucket(table_bucket_offsets, t_id, hashcode, &bucket_id,
                         &bkt_begin, &table_cap);
@@ -234,7 +369,7 @@ __global__ void table_lookup_kernel(
       if (leader) {
         if constexpr (!BackingRows) flags[i] = CachePrefetch;
         if constexpr (BackingRows)
-          indices[i] = values.address(i, table_ids[i], -1, -1);
+          indices[i] = values.address(i, SegmentedBacking ? t_id : table_ids[i], -1, -1);
         else
           indices[i] = -1;
       }
@@ -246,20 +381,44 @@ __global__ void table_lookup_kernel(
     bool checked_overflow = false;
     Iter overflow_slot = -1;
     if constexpr (cooperative) {
-      iter = cache_warp_find<false>(bucket, key, hashcode);
+      // Byte views of a valid table may start eight bytes into an allocation.
+      const bool packed = bucket.capacity() == 1024 &&
+                          (reinterpret_cast<uintptr_t>(bucket.digests(0)) & 15) == 0;
+      // The table gate excludes placement and erasure while probing. A full
+      // bucket cannot terminate at a vacant slot, and an empty overflow
+      // bucket cannot contain this key.
+      const bool full = GatedTimestamp && cache.sizes && cache.sizes[bucket_id] == 1024;
+      if (packed && full)
+        iter = find_packed_cache_slot<1024, group, true>(bucket, key, hashcode);
+      else if (packed)
+        iter = find_packed_cache_slot<1024, group>(bucket, key, hashcode);
+      else
+        iter = cache_warp_find<false, false, group>(bucket, key, hashcode);
       found = iter >= 0;
       if (!found) {
-        overflow_slot = cache_warp_find<true>(ovf_table[t_id], key, hashcode);
+        if (!GatedTimestamp || !cache.overflow_sizes || cache.overflow_sizes[t_id])
+          overflow_slot = cache_warp_find<true, false, group>(ovf_table[t_id], key, hashcode);
         checked_overflow = true;
       }
       if (!leader) continue;
+    } else if (!EnableOverflow && !CachePrefetch &&
+               (reinterpret_cast<uintptr_t>(bucket.digests(0)) & 15) == 0 &&
+               (bucket.capacity() == 128 || bucket.capacity() == 1024)) {
+      // Only the probe changes. A scored hit still takes the slot lock below.
+      iter = bucket.capacity() == 128 ? find_packed_slot<128>(bucket, key, hashcode, nullptr)
+                                      : find_packed_slot<1024>(bucket, key, hashcode, nullptr);
+      found = iter >= 0;
     } else {
       int64_t step = 0;
       found = bucket.probe<ProbingGroupSize>(key, iter, step) == Bucket::ProbeResult::Existed;
     }
     IndexType index = -1;
     if (found) {
-      if constexpr (PolicyType == ScorePolicyType::Const) {
+      if constexpr (GatedTimestamp) {
+        // Each key is unique within its table. The module's table gate orders
+        // slot replacement against this probe; backward may still drop a pin.
+        *bucket.scores(iter) = score;
+      } else if constexpr (PolicyType == ScorePolicyType::Const) {
         // Return the reduction score (frequency for LruLfu; word 0 otherwise),
         // not word 0 which for LruLfu is the timestamp.
         if constexpr (!CachePrefetch && !BackingRows)
@@ -309,7 +468,9 @@ __global__ void table_lookup_kernel(
             const auto flat = table.capacity() + t_id * ovf_bucket.capacity() + local;
             atomicAdd(cache.counter + flat, 1);
           }
-          if constexpr (PolicyType == ScorePolicyType::Const) {
+          if constexpr (GatedTimestamp) {
+            *ovf_bucket.scores(local) = score;
+          } else if constexpr (PolicyType == ScorePolicyType::Const) {
             // Reduction score (frequency for LruLfu), not word 0 (timestamp).
             if constexpr (!CachePrefetch)
               score = *ovf_bucket.reduction_score(local);
@@ -337,6 +498,49 @@ __global__ void table_lookup_kernel(
       flags[i] = CachePrefetch ? !found : found;
     }
     indices[i] = index;
+  }
+}
+
+template <typename Table, int ProbingGroupSize, ScorePolicyType PolicyType,
+          bool EnableOverflow = false, bool CachePrefetch = false,
+          bool BackingRows = false>
+__global__ void table_lookup_kernel(
+    Table table, int64_t const *__restrict__ table_bucket_offsets,
+    int64_t batch, typename Table::KeyType const *__restrict__ input_keys,
+    int64_t const *__restrict__ table_ids, bool *__restrict__ flags,
+    IndexType *__restrict__ indices, ScoreType *__restrict__ score_input,
+    int64_t *__restrict__ score_output, Table ovf_table,
+    int64_t const *__restrict__ ovf_output_offsets,
+    int64_t const *__restrict__ num_valid, CacheLookupRows cache = {},
+    BackingValueLookup values = {}) {
+  lookup_table_rows<Table, ProbingGroupSize, PolicyType, EnableOverflow, CachePrefetch, BackingRows>(
+      blockIdx.x, gridDim.x, table, table_bucket_offsets, batch, input_keys, table_ids,
+      flags, indices, score_input, score_output, ovf_table, ovf_output_offsets,
+      num_valid, cache, values);
+}
+
+template <bool GatedTimestamp, typename Table>
+__global__ void lookup_cache_and_backing_rows(
+    Table main, const int64_t *main_offsets, Table overflow, const int64_t *overflow_offsets,
+    Table backing, const int64_t *backing_offsets, const typename Table::KeyType *keys,
+    int64_t batch, CacheLookupRows cache, bool *misses, IndexType *slots,
+    BackingValueLookup values, IndexType *addresses) {
+  // Each nine-block group covers 256 keys. Eight blocks probe the cache with
+  // subwarps, while one probes the backing map with a thread per key. Each
+  // map owns its scores, and only the subsequent compaction needs both results.
+  constexpr int group = 8;
+  constexpr auto policy = ScorePolicyType::GlobalTimer;
+  const int64_t tile = blockIdx.x / (group + 1);
+  const int64_t tiles = gridDim.x / (group + 1);
+  const int role = blockIdx.x % (group + 1);
+  if (role == group) {
+    lookup_table_rows<Table, 1, policy, false, false, true, true, GatedTimestamp>(
+        tile, tiles, backing, backing_offsets, batch, keys, nullptr, nullptr, addresses,
+        nullptr, nullptr, Table{}, nullptr, nullptr, cache, values);
+  } else {
+    lookup_table_rows<Table, group, policy, true, true, false, false, GatedTimestamp>(
+        tile * group + role, tiles * group, main, main_offsets, batch, keys, nullptr,
+        misses, slots, nullptr, nullptr, overflow, overflow_offsets, nullptr, cache);
   }
 }
 
@@ -691,7 +895,8 @@ __device__ __forceinline__ void insert_and_evict_body(
     int32_t *__restrict__ ovf_counter,
     int64_t const *__restrict__ ovf_output_offsets, uint64_t cur_ts,
     int64_t const *__restrict__ num_valid, int64_t *refused = nullptr,
-    RefusedOutput refused_output = RefusedOutput::PinnedFlag, Evictor evictor = {}) {
+    RefusedOutput refused_output = RefusedOutput::PinnedFlag, Evictor evictor = {},
+    int read_blocks = 0) {
 
   using KeyType = typename Table::KeyType;
   using Bucket = typename Table::BucketType;
@@ -710,7 +915,10 @@ __device__ __forceinline__ void insert_and_evict_body(
   static_assert(ProbingGroupSize == 1 || ProbingGroupSize == 32);
   static_assert(ProbingGroupSize == 1 || KernelTraits::CompactTileSize == 1);
 
-  auto tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  // Cache exchange can reserve leading blocks for independent PCIe reads.
+  const int64_t placement_block = static_cast<int64_t>(blockIdx.x) - read_blocks;
+  const int64_t placement_blocks = static_cast<int64_t>(gridDim.x) - read_blocks;
+  auto tid = placement_block * blockDim.x + threadIdx.x;
   // The live prefix may end mid-warp. A one-lane tile keeps the eviction
   // ballot valid for every length.
   const int64_t n = counted_limit(num_valid, batch);
@@ -726,7 +934,7 @@ __device__ __forceinline__ void insert_and_evict_body(
   __shared__ ScoreType sm_scores[BlockSize * BufferDim];
 
   for (int64_t i = tid / ProbingGroupSize; i < n;
-       i += int64_t(gridDim.x) * blockDim.x / ProbingGroupSize) {
+       i += placement_blocks * blockDim.x / ProbingGroupSize) {
 
     KeyType key = input_keys[i];
 
@@ -748,8 +956,18 @@ __device__ __forceinline__ void insert_and_evict_body(
     // regular CAS/retry sequence, including changes since cache preparation.
     bool exhausted = false;
     if constexpr (ProbingGroupSize == 32) {
-      if (table_cap > 0)
-        exhausted = cache_warp_find<false, true>(bucket, key, hashcode) == -1;
+      if (table_cap > 0) {
+        // Another insertion can publish a prepared miss before reservation.
+        // A full bucket still needs exact key comparisons, but it has no
+        // vacant slot. Read 16 tags per lane and skip empty-tag comparisons.
+        cuda::atomic_ref<int, cuda::thread_scope_device> size(bucket_sizes[bucket_id]);
+        if (bucket.capacity() == 1024 && (reinterpret_cast<uintptr_t>(bucket.digests(0)) & 15) == 0 &&
+            size.load(cuda::memory_order_relaxed) == 1024) {
+          exhausted = !full_cache_bucket_contains(bucket, key, hashcode);
+        } else {
+          exhausted = cache_warp_find<false, true, ProbingGroupSize>(bucket, key, hashcode) == -1;
+        }
+      }
       if (threadIdx.x % 32 != 0) continue;
     }
     ScoreType score = Policy::get(score_input, i);

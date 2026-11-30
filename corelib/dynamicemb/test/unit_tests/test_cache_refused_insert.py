@@ -27,7 +27,7 @@ from dynamicemb import (
     EmbOptimType,
 )
 from dynamicemb.batched_dynamicemb_tables import BatchedDynamicEmbeddingTablesV2
-from dynamicemb.key_value_table import get_insert_score_arg, store_to_flat
+from dynamicemb.key_value_table import get_insert_score_arg, load_from_flat, store_to_flat
 from dynamicemb.scored_hashtable import ScoreArg, ScorePolicy
 from dynamicemb.types import CopyMode
 
@@ -49,11 +49,11 @@ def nan_for_unwritten_memory():
     torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
 
 
-def make_model():
+def make_model(cache_rows=CACHE_ROWS, dim=DIM, optimizer=EmbOptimType.SGD):
     assert torch.cuda.is_available()
     options = [
         DynamicEmbTableOptions(
-            dim=DIM,
+            dim=dim,
             max_capacity=STORAGE_CAPACITY,
             init_capacity=STORAGE_CAPACITY,
             bucket_capacity=128,
@@ -61,7 +61,7 @@ def make_model():
             index_type=torch.int64,
             embedding_dtype=torch.float32,
             # SGD keeps no optimizer state: a row is DIM floats.
-            local_hbm_for_values=CACHE_ROWS * DIM * 4,
+            local_hbm_for_values=cache_rows * dim * 4,
             caching=True,
             # A row holds its key: key % 100000 in every column.
             initializer_args=DynamicEmbInitializerArgs(
@@ -75,16 +75,16 @@ def make_model():
         feature_table_map=[0],
         output_dtype=torch.float32,
         pooling_mode=DynamicEmbPoolingMode.NONE,
-        optimizer=EmbOptimType.SGD,
+        optimizer=optimizer,
         learning_rate=0.25,
     )
     cache = model._cache
     assert cache is not None
     km = cache._state.key_index_map
     # One bucket and an overflow area of three: the state's capacity counts both.
-    assert km.capacity_ == CACHE_ROWS
+    assert km.capacity_ == cache_rows
     assert km.overflow_bucket_capacity_ == 3 * CACHE_ROWS
-    assert cache._state.capacity == CACHE_SLOTS
+    assert cache._state.capacity == cache_rows + km.overflow_bucket_capacity_
     return model
 
 
@@ -95,10 +95,12 @@ def prefetch(model, keys):
     return model._prefetch_states[-1]
 
 
-def test_refused_keys_stop_the_prefetch_and_keep_the_storage():
-    model = make_model()
-    # The failing prefetch hits key 1 and evicts a dirty row for key 10001.
-    warm_keys = torch.tensor([1, 10001], dtype=torch.int64, device="cuda")
+@pytest.mark.parametrize("preload_backing,num_keys", [(False, 6000), (True, 6000), (True, 40960)])
+def test_refused_keys_stop_the_prefetch_and_keep_the_storage(preload_backing, num_keys):
+    dim = 128 if preload_backing else DIM
+    model = make_model(dim=dim)
+    # The failing prefetch hits key 1 and evicts one dirty row outside the requested keys.
+    warm_keys = torch.tensor([1, num_keys + 1], dtype=torch.int64, device="cuda")
     offsets = torch.tensor([0, 2], dtype=torch.int64, device="cuda")
     with torch.no_grad():
         model(warm_keys, offsets)
@@ -106,11 +108,16 @@ def test_refused_keys_stop_the_prefetch_and_keep_the_storage():
     victim_tid = torch.zeros_like(victim)
     _, found, slot = model._cache.lookup(victim, victim_tid, num_valid=full_count(victim))
     assert found.item()
-    dirty_value = torch.full((1, DIM), -7.0, device="cuda")
+    dirty_value = torch.full((1, dim), -7.0, device="cuda")
     store_to_flat(
         model._cache._state, slot, victim_tid, dirty_value, num_valid=full_count(slot)
     )
-    keys = torch.arange(1, 6001, dtype=torch.int64, device="cuda")
+    keys = torch.arange(1, num_keys + 1, dtype=torch.int64, device="cuda")
+    if preload_backing:
+        # The zero-new report permits deferred reads until the same report
+        # reveals refusals. The accepted rows must still get their values.
+        stored = keys[1:].float()[:, None].expand(-1, dim).contiguous()
+        model._storage.insert(keys[1:], torch.zeros_like(keys[1:]), stored)
     with pytest.raises(
         RuntimeError, match=rf"could not place {keys.numel() - CACHE_SLOTS} keys"
     ):
@@ -130,8 +137,14 @@ def test_refused_keys_stop_the_prefetch_and_keep_the_storage():
     )
     founds, values = found[5], found[7]
     assert bool(founds.all())
-    expected = (keys % 100000).float()[:, None].expand(-1, DIM)
+    expected = (keys % 100000).float()[:, None].expand(-1, dim)
     torch.testing.assert_close(values, expected, rtol=0, atol=0)
+    if preload_backing:
+        _, cached, slots = model._cache.lookup(keys, table_ids)
+        reads = load_from_flat(
+            model._cache._state, slots[cached], table_ids[cached], copy_mode=CopyMode.EMBEDDING
+        )
+        torch.testing.assert_close(reads, expected[cached], rtol=0, atol=0)
     found = model._storage.find(
         victim, victim_tid, copy_mode=CopyMode.EMBEDDING, num_valid=full_count(victim)
     )
@@ -149,7 +162,8 @@ def test_a_batch_that_fits_is_not_refused():
     assert counter.sum().item() == keys.numel()
 
 
-def test_dense_reservation_evicts_oldest_unpinned_rows(monkeypatch):
+@pytest.mark.parametrize("half", [0, 1])
+def test_dense_reservation_evicts_oldest_unpinned_rows(monkeypatch, half):
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
     model = make_model()
     # One full main bucket. Hold 25 rows for an outstanding prefetch and set
@@ -161,8 +175,17 @@ def test_dense_reservation_evicts_oldest_unpinned_rows(monkeypatch):
     prefetch(model, old[:25])
     table = model._cache._state.key_index_map
     name = table.score_names_[0]
-    _, present, _ = table.lookup(old, tids, ScoreArg(name, old, ScorePolicy.ASSIGN))
+    readonly = ScoreArg(name, None, ScorePolicy.CONST)
+    _, present, resident_slots = table.lookup(old, tids, readonly)
     assert present.all()
+    # Make the oldest unpinned slot lie in the selected half of the bucket.
+    # Keep lower scores on the 25 pinned rows to exercise their protection.
+    ages = (resident_slots - half * (CACHE_ROWS // 2)) % CACHE_ROWS
+    scores = ages + 25
+    scores[:25] = old[:25]
+    table.lookup(old, tids, ScoreArg(name, scores, ScorePolicy.ASSIGN))
+    expected = torch.ones_like(present)
+    expected[25 + torch.argsort(scores[25:])[:500]] = False
 
     # More than 4K input rows choose ranked reservation; 500 unique misses
     # must displace exactly the first 500 unpinned rows.
@@ -172,17 +195,92 @@ def test_dense_reservation_evicts_oldest_unpinned_rows(monkeypatch):
     def publish_before_exchange(*args, **kwargs):
         # A callback or another stream can make a prepared miss resident.
         # Reservation must find it and use its existing slot.
-        table.insert(incoming[:1], tids[:1], ScoreArg(name, None, ScorePolicy.GLOBAL_TIMER))
+        published = table.insert(incoming[:1], tids[:1], ScoreArg(name, None, ScorePolicy.GLOBAL_TIMER))
+        assert published.item() // (CACHE_ROWS // 2) == half
         return exchange(*args, **kwargs)
 
     monkeypatch.setattr(lookup, "exchange_cache_storage", publish_before_exchange)
     prefetch(model, incoming.repeat(10))
-    readonly = ScoreArg(name, None, ScorePolicy.CONST)
     _, present, _ = table.lookup(old, tids, readonly)
-    torch.testing.assert_close(present, (old < 25) | (old >= 525))
+    torch.testing.assert_close(present, expected)
     _, present, slots = table.lookup(incoming, torch.zeros_like(incoming), readonly)
     assert present.all() and slots.unique().numel() == incoming.numel()
     assert int(table._ref_counter.sum()) == 525
+
+
+@pytest.mark.parametrize(
+    ("num_misses", "scores"),
+    [(8, "ascending"), (96, "ascending"), (31, "equal"),
+     (31, "shared_bits"), (31, "wide"), (31, "cross_word"), (31, "epoch_boundary"),
+     (32, "window32"), (32, "window128"), (32, "window129"),
+     (31, "stale_equal"), (96, "stale_ascending")],
+)
+def test_sparse_cache_reservation_keeps_oldest_unpinned_order(monkeypatch, num_misses, scores):
+    monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
+    model = make_model(cache_rows=16 * CACHE_ROWS)
+    table = model._cache._state.key_index_map
+    # Concentrate all new keys in one bucket of an otherwise much larger
+    # cache. Eight misses skip ranking, 31 use the short list, and 96
+    # exhaust it and exercise the ordinary exact LRU search.
+    keys = torch.arange(1, 48 * CACHE_ROWS, device="cuda")
+    grouped, offsets, _ = table.bucketize_keys(keys, torch.zeros_like(keys))
+    assert offsets[1].item() >= CACHE_ROWS + num_misses
+    old = grouped[:CACHE_ROWS].contiguous()
+    incoming = grouped[CACHE_ROWS:CACHE_ROWS + num_misses].contiguous()
+    tids = torch.zeros_like(old)
+    with torch.no_grad():
+        model(old, old.new_tensor([0, old.numel()]))
+    prefetch(model, old[:25])
+    score = torch.arange(CACHE_ROWS, device=old.device)
+    if scores in ("equal", "stale_equal"):
+        score.zero_()
+    elif scores == "shared_bits":
+        score = (1 << 40) | ((score % 19) << 10) | 5
+    elif scores == "wide":
+        score = ((score % 3) << 36) | (score % 19)
+    elif scores == "cross_word":
+        score = (1 << 33) - 2048 + (score * 71 % 4096)
+    elif scores == "epoch_boundary":
+        # Many equal low scores force the radix fallback. Values straddle
+        # bit 63 and span more than 32 bits but share 32 trailing zero bits.
+        score = (score % 4) * (1 << 32) - 2 * (1 << 32)
+        score = score ^ torch.iinfo(torch.int64).min
+    elif scores.startswith("window"):
+        # The first 25 rows are pinned. Give the given number of eligible
+        # slots the same low unsigned score, crossing the sign bit for the
+        # rest. A true maximum is the reservation sentinel.
+        count = int(scores.removeprefix("window"))
+        score.fill_(-(1 << 63) + (1 << 40))
+        score[25:25 + count] = (1 << 63) - 1024
+        score[-1] = -1
+    name = table.score_names_[0]
+    _, present, old_slots = table.lookup(old, tids, ScoreArg(name, score, ScorePolicy.ASSIGN))
+    assert present.all()
+    # Equal scores preserve the scalar reducer's physical slot tie-break.
+    order = old_slots[25:].argsort() + 25
+    unsigned_order = score[order] ^ torch.iinfo(torch.int64).min
+    victims = order[unsigned_order.argsort(stable=True)[:num_misses]]
+    expected = torch.ones_like(present)
+    expected[victims] = False
+
+    # Capacity >=4096 selects the cooperative reservation, while the exact
+    # device count is only num_misses and the spare suffix is uninitialized.
+    if scores.startswith("stale_"):
+        # Model an occupancy snapshot taken before another writer filled these
+        # slots. Every physical slot is occupied, so the slow path must still
+        # evict exactly the oldest unpinned keys and preserve equal-score ties.
+        table.bucket_sizes[0] -= num_misses
+    try:
+        prefetch(model, incoming.repeat((4096 + num_misses - 1) // num_misses))
+    finally:
+        if scores.startswith("stale_"):
+            table.bucket_sizes[0] += num_misses
+    readonly = ScoreArg(name, None, ScorePolicy.CONST)
+    _, present, _ = table.lookup(old, tids, readonly)
+    torch.testing.assert_close(present, expected)
+    _, present, slots = table.lookup(incoming, tids[:num_misses], readonly)
+    assert present.all() and slots.unique().numel() == num_misses
+    assert int(table._ref_counter.sum()) == 25 + num_misses
 
 
 def test_failed_preparation_preserves_dirty_victim_and_hit_pins(monkeypatch):
@@ -203,16 +301,16 @@ def test_failed_preparation_preserves_dirty_victim_and_hit_pins(monkeypatch):
     prepare = lookup.prepare_cache_lookup
     fail_once = True
 
-    def fail_during_compaction(*args):
+    def fail_during_compaction(*args, **kwargs):
         nonlocal fail_once
         if fail_once:
             fail_once = False
             # The first probe pins the warm row. An invalid weight column then
             # fails while the native op is packing the misses.
             return prepare(
-                *args[:-2], torch.zeros_like(args[0], dtype=torch.float32), args[-1]
+                *args[:-2], torch.zeros_like(args[0], dtype=torch.float32), args[-1], **kwargs
             )
-        return prepare(*args)
+        return prepare(*args, **kwargs)
 
     monkeypatch.setattr(lookup, "prepare_cache_lookup", fail_during_compaction)
     with pytest.raises(RuntimeError, match="8-byte"):
@@ -337,3 +435,109 @@ def test_exchange_deterministic_waves_protect_earlier_placements(monkeypatch):
     torch.testing.assert_close(counter, pins)
     in_flight.backward(torch.zeros_like(in_flight))
     assert counter.count_nonzero().item() == 0
+
+
+def test_cached_timestamp_probe_keeps_pins_across_prefetch_streams(monkeypatch):
+    import dynamicemb.batched_dynamicemb_function as fn
+
+    model = make_model(cache_rows=8 * CACHE_ROWS, dim=128)
+    keys = torch.arange(4101, device="cuda").repeat(2)
+    offsets = keys.new_tensor([0, keys.numel()])
+    permuted = keys.roll(17)
+    seen = []
+    native = fn.prepare_cache_lookup
+
+    def observed(*args, **kwargs):
+        seen.append((kwargs["gated"], kwargs["deferred_sources"] is not None))
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(fn, "prepare_cache_lookup", observed)
+    warm = model(keys, offsets)
+    warm.backward(torch.zeros_like(warm))
+
+    main = torch.cuda.current_stream()
+    producers = [torch.cuda.Stream(), torch.cuda.Stream()]
+    for stream, batch in zip(producers, (keys, permuted)):
+        stream.wait_stream(main)
+        with torch.cuda.stream(stream):
+            model.prefetch(batch, offsets, forward_stream=main)
+    for stream in producers:
+        main.wait_stream(stream)
+    pins = model._cache._state.key_index_map._ref_counter
+    assert int(pins.sum()) == 2 * 4101 and int(pins.max()) == 2
+    for batch, remaining in ((keys, 4101), (permuted, 0)):
+        out = model(batch, offsets)
+        assert torch.equal(out, batch.float()[:, None].expand_as(out))
+        out.backward(torch.zeros_like(out))
+        assert int(pins.sum()) == remaining
+    assert seen == [(True, True)] * 3
+
+
+@pytest.mark.parametrize("optimizer", [EmbOptimType.SGD, EmbOptimType.EXACT_SGD])
+def test_cache_sequence_keeps_queued_and_allocated_outputs_late(monkeypatch, optimizer):
+    model = make_model(cache_rows=32768, dim=128, optimizer=optimizer)
+    keys = torch.arange(4096, device="cuda").repeat(12)
+    offsets = keys.new_tensor([0, keys.numel()])
+    native = lookup.exchange_cache_storage
+    requested = []
+
+    def record(*args, **kwargs):
+        requested.append(kwargs.get("sequence") is not None)
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(lookup, "exchange_cache_storage", record)
+    pins = model._cache._state.key_index_map._ref_counter
+    expected = keys.float()[:, None].expand(-1, 128).clone()
+
+    first = model(keys, offsets)
+    second = model(keys.roll(13), offsets)
+    assert torch.equal(first, expected) and torch.equal(second, expected.roll(13, 0))
+    assert first.data_ptr() != second.data_ptr() and int(pins.sum()) == 8192
+    grad = torch.zeros_like(first)
+    grad[:, 0] = 1
+    second.backward(grad)
+    assert int(pins.sum()) == 4096
+    first.backward(grad)
+    assert int(pins.sum()) == 0
+    assert torch.equal(first, expected) and torch.equal(second, expected.roll(13, 0))
+    expected[:, 0] -= 6  # Twelve occurrences, two backward calls, learning rate 0.25.
+
+    main = torch.cuda.current_stream()
+    producer = torch.cuda.Stream()
+    producer.wait_stream(main)
+    with torch.cuda.stream(producer):
+        model.prefetch(keys, offsets, forward_stream=main)
+    main.wait_stream(producer)
+    assert model._prefetch_states[-1].sequence_output is None
+    queued = model(keys, offsets)
+    assert torch.equal(queued, expected)
+    queued.backward(torch.zeros_like(queued))
+
+    permutation = torch.arange(len(keys) - 1, -1, -1, dtype=torch.int32, device="cuda")
+    destination = torch.empty_like(queued)
+    model.output_alloc = lambda *args: (destination, permutation)
+    permuted = model(keys, offsets)
+    assert permuted.data_ptr() == destination.data_ptr()
+    assert torch.equal(permuted, expected.flip(0))
+    permuted.backward(torch.zeros_like(permuted))
+    assert int(pins.sum()) == 0
+    assert requested == [True, True, False, False]
+
+
+def test_cache_sequence_respects_overridden_prefetch(monkeypatch):
+    model = make_model(cache_rows=32768, dim=128)
+    keys = torch.arange(4096, device="cuda").repeat(8)
+    offsets = keys.new_tensor([0, keys.numel()])
+    held = model(keys, offsets)
+    original_prefetch = model.prefetch
+
+    def update_before_forward(indices, offsets, frequency_counters=None, scores=None):
+        original_prefetch(indices, offsets, frequency_counters=frequency_counters, scores=scores)
+        assert model._prefetch_states[-1].sequence_output is None
+        held.backward(torch.ones_like(held))
+
+    monkeypatch.setattr(model, "prefetch", update_before_forward)
+    current = model(keys, offsets)
+    assert torch.equal(current, (keys.float() - 2)[:, None].expand_as(current))
+    current.backward(torch.zeros_like(current))
+    assert not model._cache._state.key_index_map._ref_counter.count_nonzero().item()

@@ -50,16 +50,50 @@ struct BackingValueAddresses {
   at::Tensor backing;
   CacheOptionalTensor layout_tags, sources;
 };
+using CacheBucketSizes = std::optional<std::tuple<at::Tensor, at::Tensor>>;
+
+struct JointBackingLookup {
+  const BackingLookupMap &map;
+  const CacheValueLayout &layout;
+  at::Tensor addresses;
+  bool gated;
+  CacheBucketSizes sizes;
+};
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> lookup_cache_rows(
+    at::Tensor keys, at::Tensor key_offsets, const CacheLookupMap &map,
+    const CacheScoreArg &score, const CacheOptionalTensor &num_valid,
+    std::optional<int64_t> host_num_valid, const JointBackingLookup *backing);
+
 BackingValueAddresses lookup_backing_values(
     const BackingLookupMap &map, const CacheValueLayout &values, at::Tensor keys,
     at::Tensor tids, const CacheScoreArg &score, const CacheOptionalTensor &num_valid = {},
     const CacheOptionalTensor &needed = {}, const CacheOptionalTensor &source_ptrs = {},
     const CacheOptionalTensor &source_slots = {});
 
+// A bounded group of backing hits can be read while independent
+// blocks rank cache victims. The remaining hits move after placement.
+constexpr int64_t kMinOrderedVictims = 32768;
+struct CacheReadPrefix {
+  const int64_t *sources;
+  uint4 *staged;
+  int64_t rows;
+  int blocks;
+  bool wide;
+
+  // Share this test with the post-report consumer so a device-skipped prefix
+  // never advances the remaining input range. Leave large Adam worklists in
+  // their original page order during the subsequent duplex exchange.
+  __host__ __device__ int64_t live_rows(int64_t live) const {
+    if (live < kMinOrderedVictims || (wide && live > 98304)) return 0;
+    return rows < live ? rows : live;
+  }
+};
+
 std::optional<EvictionResult> try_ranked_cache_reservation(
     const CacheLookupMap &map, at::Tensor sizes, at::Tensor overflow_sizes,
     at::Tensor keys, at::Tensor tids, at::Tensor count, at::Tensor backing_count,
-    at::Tensor status);
+    at::Tensor status, CacheReadPrefix prefix);
 
 std::tuple<at::Tensor, at::Tensor, std::vector<CacheOptionalTensor>>
 flagged_compact(at::Tensor flags, std::vector<CacheOptionalTensor> inputs,

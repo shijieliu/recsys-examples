@@ -38,6 +38,7 @@ import numpy as np
 import torch  # usort:skip
 import torch.distributed as dist
 from dynamicemb.device_count import read_host_count
+from dynamicemb.initializer import ConstantInitializer
 from dynamicemb.checkpoint_io import (  # noqa: F401 - preserve checkpoint helper exports
     META_EMBEDDING_DIM,
     META_EMBEDDING_DTYPE,
@@ -93,6 +94,10 @@ from dynamicemb_extensions import (
     fill_rows,
     flagged_compact,
     gather_embedding,
+    expand_table_ids_cuda,
+    lookup_embedding_rows,
+    gather_mapped_training_rows,
+    store_mapped_training_rows,
 )
 from dynamicemb_extensions import load_from_flat_table_contiguous as _load_contiguous
 from dynamicemb_extensions import load_from_flat_table_emb as _load_emb
@@ -1420,6 +1425,7 @@ def load_from_flat(
     *,
     num_valid: Optional[torch.Tensor] = None,
     host_num_valid: Optional[int] = None,
+    group_host_rows: bool = False,
 ) -> torch.Tensor:
     """Rows ``indices`` of the value buffers, one output row per index.
 
@@ -1437,7 +1443,11 @@ def load_from_flat(
         max_dim = state.value_dim
         _load = _load_value
     output = torch.empty(N, max_dim, dtype=state.emb_dtype, device=state.device)
-    if N > 0:
+    if group_host_rows:
+        gather_mapped_training_rows(
+            state.table_ptrs_dev, indices, table_ids, output, num_valid, host_num_valid
+        )
+    elif N > 0:
         _load(
             state.table_ptrs_dev,
             indices,
@@ -1481,7 +1491,13 @@ def load_from_flat_by(
         out_rows,
         num_valid=num_valid,
         host_num_valid=host_num_valid,
+        # Main and overflow slots index the same per-table value buffer.
+        uniform_value_dim=state.value_dim if state.uniform_value_shape else 0,
     )
+
+
+# Region ordering amortizes its descriptor and radix passes on large batches.
+_MIN_ORDERED_HOST_WRITES = 131072
 
 
 def store_to_flat(
@@ -1493,18 +1509,45 @@ def store_to_flat(
     num_valid: Optional[torch.Tensor] = None,
     input_rows: Optional[torch.Tensor] = None,
     host_num_valid: Optional[int] = None,
+    ordered_writeback: bool = False,
 ) -> None:
     """Write the live values into nonnegative table rows.
 
     With ``input_rows``, table row ``indices[i]`` takes ``values[input_rows[i]]``.
+    Training may order independent host writes when each resolved row has one
+    finalized value and all source values live in a separate GPU buffer.
     """
     if values.dim() == 1:
         values = values.unsqueeze(1)
+    values = encode_table_values(values, state.emb_dtype)
+    if (
+        ordered_writeback
+        and _MIN_ORDERED_HOST_WRITES <= indices.numel() < 2**31
+        and (host_num_valid is None or host_num_valid >= _MIN_ORDERED_HOST_WRITES)
+        and indices.dtype == table_ids.dtype == torch.int64
+        and indices.is_contiguous()
+        and table_ids.is_contiguous()
+        and values.is_contiguous()
+        and values.shape[0] <= 2**31 - 1
+        and state.uniform_value_shape
+        and values.size(1) == state.value_dim
+        # Wide identity stores already saturate the host link. An explicit
+        # source map (e.g. the hybrid tier) makes wide writes sparse at both ends.
+        and (
+            values.size(1) * values.element_size() == 512
+            or (input_rows is not None and values.size(1) * values.element_size() == 1536)
+        )
+        and all(not t.is_device_buffer() for t in state.tables)
+    ):
+        store_mapped_training_rows(
+            state.table_ptrs_dev, indices, table_ids, values, num_valid, host_num_valid, input_rows
+        )
+        return
     _store_value(
         state.table_ptrs_dev,
         indices,
         table_ids,
-        encode_table_values(values, state.emb_dtype),
+        values,
         state.table_value_dims,
         state.table_emb_dims,
         state.emb_dim,
@@ -1949,6 +1992,7 @@ def _insert_key_values(
     *,
     input_rows: Optional[torch.Tensor] = None,
     host_num_valid: Optional[int] = None,
+    ordered_writeback: bool = False,
 ) -> None:
     """Insert the live keys with their
     ``values``; nothing is read back, except the count of the keys evicted when the
@@ -1986,6 +2030,7 @@ def _insert_key_values(
         values,
         num_valid=num_valid,
         input_rows=input_rows,
+        ordered_writeback=ordered_writeback,
         host_num_valid=host_num_valid,
     )
 
@@ -3296,6 +3341,28 @@ class DynamicEmbStorage(Storage):
             score_source(self._state, lfu_accumulated_frequency, key_scores),
             host_num_valid=host_num_valid,
         )
+        # Training passes its unique keys here. On large host batches,
+        # order the reads by physical address and keep the original GPU row
+        # for fan-out and the optimizer. Sorting costs more on short batches.
+        capacity = indices.numel()
+        bound = capacity if host_num_valid is None else min(capacity, host_num_valid)
+        group_host_rows = (
+            self._state.training
+            and copy_mode == CopyMode.VALUE
+            and self._state.uniform_value_shape
+            and 131072 <= bound
+            and capacity < 2**31
+            and not self._state.tables[0].is_device_buffer()
+        )
+        owner = getattr(self, "_host_adam_snapshots", None)
+        if (owner is not None and owner.enabled and self._state.training
+                and copy_mode == CopyMode.VALUE and num_valid is not None
+                and bound >= owner.min_requests and capacity < 2**31
+                and os.environ.get("DEMB_DETERMINISM_MODE") is None
+                and not torch.cuda.is_current_stream_capturing()
+                and int(found[0].item()) == 0):
+            values = owner.borrow(self._state, indices, table_ids, num_valid)
+            return (*found, values)
         values = load_from_flat(
             self._state,
             indices,
@@ -3303,6 +3370,7 @@ class DynamicEmbStorage(Storage):
             copy_mode=copy_mode,
             num_valid=num_valid,
             host_num_valid=host_num_valid,
+            group_host_rows=group_host_rows,
         )
         return (*found, values)
 
@@ -3343,6 +3411,7 @@ class DynamicEmbStorage(Storage):
         num_valid: Optional[torch.Tensor] = None,
         input_rows: Optional[torch.Tensor] = None,
         host_num_valid: Optional[int] = None,
+        ordered_writeback: bool = False,
     ) -> None:
         """Insert the live keys with their values (see
         :func:`_insert_key_values`)."""
@@ -3355,6 +3424,7 @@ class DynamicEmbStorage(Storage):
             preserve_existing,
             num_valid,
             input_rows=input_rows,
+            ordered_writeback=ordered_writeback,
             host_num_valid=host_num_valid,
         )
 
@@ -3990,44 +4060,62 @@ class HybridStorage(Storage):
             miss_inputs=(missing_indices_hbm,),
             host_num_valid=host_num_valid,
         )
-        host_values = load_from_flat(
-            self._host,
-            indices_host,
-            missing_table_ids_hbm,
-            copy_mode=copy_mode,
-            num_valid=num_missing_hbm,
-            host_num_valid=host_num_valid,
-        )
-        # Only host-tier hits have a value and score to copy back to the original rows.
-        num_hits, host_rows, (output_rows,) = flagged_compact(
-            founds_host,
-            [missing_indices_hbm],
-            num_missing_hbm,
-            host_num_valid=host_num_valid,
-        )
-        gather_embedding(
-            host_values,
-            values,
-            host_rows,
-            output_rows,
-            num_valid=num_hits,
-            host_num_valid=host_num_valid,
-        )
-        gather_embedding(
-            scores_host,
-            scores_hbm,
-            host_rows,
-            output_rows,
-            num_valid=num_hits,
-            host_num_valid=host_num_valid,
-        )
-        fill_rows(
-            founds_hbm,
-            True,
-            indices=output_rows,
-            num_valid=num_hits,
-            host_num_valid=host_num_valid,
-        )
+        if (
+            self.training
+            and copy_mode == CopyMode.VALUE
+            and self._host.uniform_value_shape
+            and self._hbm.uniform_value_shape
+            and self._host.emb_dtype == self._hbm.emb_dtype
+            and self._host.emb_dim == self._hbm.emb_dim
+            and self._host.value_dim == self._hbm.value_dim
+            and indices_host.numel() < 2**31
+        ):
+            # The compacted HBM misses already map each host result to its final
+            # position in the unique-value buffer used for backward.
+            gather_mapped_training_rows(
+                self._host.table_ptrs_dev, indices_host, missing_table_ids_hbm,
+                values, num_missing_hbm, host_num_valid,
+                (missing_indices_hbm, founds_host, scores_host, founds_hbm, scores_hbm),
+            )
+        else:
+            host_values = load_from_flat(
+                self._host,
+                indices_host,
+                missing_table_ids_hbm,
+                copy_mode=copy_mode,
+                num_valid=num_missing_hbm,
+                host_num_valid=host_num_valid,
+            )
+            # Only host-tier hits have a value and score to copy back to the original rows.
+            num_hits, host_rows, (output_rows,) = flagged_compact(
+                founds_host,
+                [missing_indices_hbm],
+                num_missing_hbm,
+                host_num_valid=host_num_valid,
+            )
+            gather_embedding(
+                host_values,
+                values,
+                host_rows,
+                output_rows,
+                num_valid=num_hits,
+                host_num_valid=host_num_valid,
+            )
+            gather_embedding(
+                scores_host,
+                scores_hbm,
+                host_rows,
+                output_rows,
+                num_valid=num_hits,
+                host_num_valid=host_num_valid,
+            )
+            fill_rows(
+                founds_hbm,
+                True,
+                indices=output_rows,
+                num_valid=num_hits,
+                host_num_valid=host_num_valid,
+            )
         return (
             num_missing_both,
             missing_keys_both,
@@ -4052,6 +4140,7 @@ class HybridStorage(Storage):
         num_valid: Optional[torch.Tensor] = None,
         input_rows: Optional[torch.Tensor] = None,
         host_num_valid: Optional[int] = None,
+        ordered_writeback: bool = False,
     ) -> None:
         """Insert or update the live rows; the host tier takes the
         evicted keys with :func:`_insert_key_values`.
@@ -4113,6 +4202,7 @@ class HybridStorage(Storage):
                 unique_values,
                 num_valid=num_missing,
                 input_rows=missing_pos if input_rows is None else missing_input_rows,
+                ordered_writeback=ordered_writeback,
                 host_num_valid=host_num_valid,
             )
             return
@@ -4737,22 +4827,124 @@ def flush_cache(
 # ---------------------------------------------------------------------------
 
 
+def _cache_value_layout(state: DynamicEmbTableState):
+    return (
+        state.table_ptrs_dev,
+        None if state.uniform_value_shape else state.table_emb_dims,
+        None if state.uniform_value_shape else state.table_value_dims,
+        state.emb_dim,
+        state.value_dim,
+        state.emb_dtype,
+    )
+
+
+def _backing_lookup_map(state: DynamicEmbTableState):
+    table = state.key_index_map
+    return (
+        table.table_storage_, table.table_bucket_offsets_, table.bucket_capacity_,
+        table.rows_, table.num_scores_, table.table_global_capacities_,
+    )
+
+
+def _eval_row_map(state: DynamicEmbTableState):
+    return _backing_lookup_map(state), _cache_value_layout(state)
+
+
+def _readonly_eval_states(storage):
+    """Return the concrete value tiers an eval probe may read, in lookup order."""
+    if type(storage) is DynamicEmbStorage:
+        primary, backing = storage._state, None
+    elif type(storage) is HybridStorage:
+        primary, backing = storage._hbm, storage._host
+    else:
+        return None, None
+    if primary.training or primary.key_index_map.enable_overflow_:
+        return None, None
+    # A manually constructed hybrid may need its ordinary converting gather.
+    if backing is not None and (
+        backing.training
+        or backing.key_index_map.enable_overflow_
+        or backing.emb_dtype != primary.emb_dtype
+        or backing.emb_dim != primary.emb_dim
+        or backing.num_tables != primary.num_tables
+    ):
+        return None, None
+    return primary, backing
+
+
+def _eval_range_count(ranges, num_valid):
+    end = ranges[-1:]
+    return end if num_valid is None else torch.minimum(end, num_valid.reshape(1))
+
+
+def _expand_eval_ranges(ranges, capacity, num_valid):
+    # Generic storage and custom initializers consume one table ID per key.
+    # The final boundary excludes padded keys from those consumers.
+    table_ids = expand_table_ids_cuda(ranges.contiguous(), capacity)
+    return table_ids, _eval_range_count(ranges, num_valid)
+
+
+_MIN_GROUPED_HOST_EVAL_KEYS = 262144
+_MIN_GROUPED_HYBRID_EVAL_KEYS = 524288
+
+
 def _eval_lookup_storage(
     storage: Storage,
     keys: torch.Tensor,
-    table_ids: torch.Tensor,
+    table_ids: Optional[torch.Tensor],
     initializer: Callable,
     num_valid: Optional[torch.Tensor] = None,
     *,
     host_num_valid: Optional[int] = None,
+    table_ranges: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    (num_missing, _, missing_indices, _, _, _, _, embs) = storage.find(
-        keys,
-        table_ids,
-        copy_mode=CopyMode.EMBEDDING,
-        num_valid=num_valid,
-        host_num_valid=host_num_valid,
-    )
+    state, backing = _readonly_eval_states(storage)
+    defaults = initializer._eval_rows if type(initializer) is ConstantInitializer else None
+    if table_ids is None and (state is None or defaults is None):
+        table_ids, num_valid = _expand_eval_ranges(table_ranges, keys.numel(), num_valid)
+    if state is not None:
+        # Order large mapped-host reads by physical row. A single fetch can
+        # serve every occurrence without materializing another embedding buffer.
+        mapped_state = state if backing is None else backing
+        minimum = _MIN_GROUPED_HOST_EVAL_KEYS if backing is None else _MIN_GROUPED_HYBRID_EVAL_KEYS
+        group_host_rows = (
+            table_ids is None
+            and state.uniform_value_shape
+            and mapped_state.uniform_value_shape
+            and state.emb_dim * state.emb_dtype.itemsize == 512
+            and not mapped_state.tables[0].is_device_buffer()
+            and minimum <= keys.numel() < 2**31 - 1
+            and (host_num_valid is None or host_num_valid >= minimum)
+        )
+        keys = keys.contiguous()
+        if table_ids is not None:
+            table_ids = table_ids.contiguous()
+        embs, missing, _ = lookup_embedding_rows(
+            keys.to(state.key_index_map.key_type),
+            table_ids,
+            _eval_row_map(state),
+            None,
+            _eval_row_map(backing) if backing is not None else None,
+            num_valid,
+            host_num_valid,
+            False,
+            defaults,
+            table_ranges if table_ids is None else None,
+            group_host_rows,
+        )
+        if missing is None:
+            return embs
+        num_missing, missing_indices, _ = flagged_compact(
+            missing, [], num_valid, host_num_valid=host_num_valid
+        )
+    else:
+        num_missing, _, missing_indices, _, _, _, _, embs = storage.find(
+            keys,
+            table_ids,
+            copy_mode=CopyMode.EMBEDDING,
+            num_valid=num_valid,
+            host_num_valid=host_num_valid,
+        )
     initializer(
         embs,
         keys,
@@ -4767,12 +4959,57 @@ def _eval_lookup_cached(
     cache: Cache,
     storage: Storage,
     keys: torch.Tensor,
-    table_ids: torch.Tensor,
+    table_ids: Optional[torch.Tensor],
     initializer: Callable,
     num_valid: Optional[torch.Tensor] = None,
     *,
     host_num_valid: Optional[int] = None,
+    table_ranges: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if (
+        isinstance(cache, DynamicEmbCache)
+        and isinstance(storage, DynamicEmbStorage)
+        and not cache._state.training
+        and not storage._state.training
+        and not storage._state.key_index_map.enable_overflow_
+    ):
+        cache._check_placement()
+        table = cache._state.key_index_map
+        overflow = (
+            table.overflow_table_storage_,
+            table.overflow_bucket_capacity_,
+            table.overflow_output_offsets_,
+        )
+        # Both tiers are read-only. Probe backing only on a cache miss and
+        # copy each embedding directly into its final output row.
+        keys = keys.contiguous()
+        defaults = initializer._eval_rows if type(initializer) is ConstantInitializer else None
+        if table_ids is None and defaults is None:
+            table_ids, num_valid = _expand_eval_ranges(table_ranges, keys.numel(), num_valid)
+        elif table_ids is None and cache._record_cache_metrics:
+            num_valid = _eval_range_count(table_ranges, num_valid)
+        elif table_ids is not None:
+            table_ids = table_ids.contiguous()
+        embs, missing, hits = lookup_embedding_rows(
+            keys.to(table.key_type), table_ids, _eval_row_map(cache._state),
+            overflow, _eval_row_map(storage._state), num_valid, host_num_valid,
+            cache._record_cache_metrics,
+            defaults, table_ranges if table_ids is None else None,
+        )
+        if hits is not None:
+            cache.record_lookup_metrics(hits, num_valid, host_num_valid)
+        if missing is None:
+            return embs
+        # Stable selection preserves input order, including the assignment of
+        # RNG state to each missing embedding in the ordinary initializer.
+        num_missing, positions, _ = flagged_compact(
+            missing, [], num_valid, host_num_valid=host_num_valid
+        )
+        initializer(embs, keys, num_missing, table_ids, positions)
+        return embs
+
+    if table_ids is None:
+        table_ids, num_valid = _expand_eval_ranges(table_ranges, keys.numel(), num_valid)
     _, founds, cache_indices = cache.lookup(
         keys, table_ids, num_valid=num_valid, host_num_valid=host_num_valid
     )
@@ -4827,12 +5064,13 @@ def _eval_lookup_cached(
 def eval_lookup(
     storage: Storage,
     keys: torch.Tensor,
-    table_ids: torch.Tensor,
+    table_ids: Optional[torch.Tensor],
     initializer: Callable,
     *,
     num_valid: Optional[torch.Tensor] = None,
     cache: Optional[Cache] = None,
     host_num_valid: Optional[int] = None,
+    table_ranges: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Eval-only lookup (no insertion, no admission, no backward) of the first
     ``num_valid`` keys.
@@ -4846,6 +5084,8 @@ def eval_lookup(
     of ``keys``, of which only the first ``num_valid`` are defined.
     """
     assert keys.dim() == 1
+    if (table_ids is None) == (table_ranges is None):
+        raise ValueError("Supply either table_ids or table_ranges.")
     if keys.numel() == 0:
         return torch.empty(
             0,
@@ -4861,6 +5101,7 @@ def eval_lookup(
             initializer,
             num_valid,
             host_num_valid=host_num_valid,
+            table_ranges=table_ranges,
         )
     return _eval_lookup_cached(
         cache,
@@ -4870,4 +5111,5 @@ def eval_lookup(
         initializer,
         num_valid,
         host_num_valid=host_num_valid,
+        table_ranges=table_ranges,
     )

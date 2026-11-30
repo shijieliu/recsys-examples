@@ -13,6 +13,11 @@ inline int cache_copy_lane_shift(int64_t row_bytes) {
   return row_bytes <= 256 ? 3 : row_bytes <= 512 ? 4 : 5;
 }
 
+// A tile spans four 128-thread vector instructions, or six for an Adam
+// D128 row: eight 96-vector rows keep both rows and warps whole.
+template <int RowVectors> constexpr int cache_rows_per_tile =
+    RowVectors == 96 ? 8 : 512 / RowVectors;
+
 template <int Stripes>
 __device__ __forceinline__ void copy_cache_stripes(
     const uint4 *src, uint4 *dst, int lane, int lanes) {
@@ -43,6 +48,10 @@ __device__ __forceinline__ void copy_cache_region(
       copy_cache_stripes<2>(in, out, lane, lanes);
       return;
     }
+    if (words == 3 * stripe) {
+      copy_cache_stripes<3>(in, out, lane, lanes);
+      return;
+    }
     if (words == 4 * stripe) {
       copy_cache_stripes<4>(in, out, lane, lanes);
       return;
@@ -59,10 +68,10 @@ __device__ __forceinline__ void copy_cache_region(
     dst[i] = src[i];
 }
 
-// Four independent 256-byte vectors per half warp. Issue the aligned
+// Four independent row stripes per thread group. Issue the aligned
 // loads before waiting on any one transfer. Plain tensor inputs may also
 // provide an unaligned FP8 row; its raw bytes still follow the scalar path.
-struct CacheTransfer256 {
+struct CacheTransfer {
   const uint4 *src;
   uint4 *dst;
   uint4 data;
@@ -72,7 +81,8 @@ struct CacheTransfer256 {
   }
 };
 
-__device__ __forceinline__ void copy_cache_transfers_256(CacheTransfer256 (&rows)[4],
+template <int Lanes = 16>
+__device__ __forceinline__ void copy_cache_transfers(CacheTransfer (&rows)[4],
                                                          int lane) {
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
@@ -90,7 +100,7 @@ __device__ __forceinline__ void copy_cache_transfers_256(CacheTransfer256 (&rows
       row.dst[lane] = row.data;
     else
       copy_cache_region(reinterpret_cast<const uint8_t *>(row.src),
-                        reinterpret_cast<uint8_t *>(row.dst), 256, lane, 16);
+                        reinterpret_cast<uint8_t *>(row.dst), Lanes * sizeof(uint4), lane, Lanes);
   }
 }
 
