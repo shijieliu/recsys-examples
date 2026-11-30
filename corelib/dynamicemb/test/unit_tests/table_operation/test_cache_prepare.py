@@ -401,7 +401,7 @@ def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_w
     cached[old_slots] = dirty
 
     def layout(rows):
-        return _ids([rows.data_ptr()]), None, None, width, width, rows.dtype
+        return _ids([rows.data_ptr()]), None, None, 128, width, rows.dtype
 
     cache_map, backing_map = _maps(cache, backing)
     deferred = _ids([])
@@ -437,7 +437,8 @@ def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_w
     torch.cuda.current_stream().wait_stream(caller)
     assert int(new[2]) == missing
     if missing:
-        truth[-missing:] = 13.25
+        truth[-missing:, :128] = 13.25
+        truth[-missing:, 128:] = 0  # Initial Adam moments.
         _, found, row = backing.lookup(keys[-missing:], torch.zeros_like(keys[-missing:]), score)
         assert bool(found.all())
         assert torch.equal(backing_rows.to(device)[row], truth[-missing:])
