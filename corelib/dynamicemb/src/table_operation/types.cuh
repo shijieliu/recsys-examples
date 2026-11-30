@@ -81,7 +81,17 @@ template <typename T, int N, int Stride,
           typename = std::enable_if_t<sizeof(T) * Stride <= 16>>
 __forceinline__ __device__ void async_copy_bulk(T *dst, T const *src) {
   static_assert(N % Stride == 0);
-  // dst = (ScoreType*)__cvta_generic_to_shared((void*)dst);
+  // Score rows in a sliced raw table can begin on an eight-byte boundary.
+  // Each asynchronous copy requires both pointers to be aligned to its size.
+  if constexpr (Stride > 1) {
+    constexpr size_t bytes = sizeof(T) * Stride;
+    if ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) % bytes) {
+#pragma unroll
+      for (int i = 0; i < N; ++i)
+        __pipeline_memcpy_async(dst + i, src + i, sizeof(T));
+      return;
+    }
+  }
 #pragma unroll
   for (int i = 0; i < N; i += Stride) {
     __pipeline_memcpy_async(dst + i, src + i, sizeof(T) * Stride);

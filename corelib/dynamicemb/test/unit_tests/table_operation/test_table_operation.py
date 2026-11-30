@@ -1350,6 +1350,34 @@ def _check_insert(size, n, use_rows, policy):
         assert a.num_rows(0) == n
 
 
+@pytest.mark.parametrize("offset", [0, 8])
+@pytest.mark.parametrize("policy", [ScorePolicy.ASSIGN, ScorePolicy.LRU_LFU])
+def test_evict_from_raw_bucket_preserves_minimum_score(offset, policy):
+    width = 128
+    spec = ScoreSpec("score", policy)
+    table = get_scored_table([width], bucket_capacity=width, score_specs=[spec])
+    keys = torch.arange(1, width + 1, device="cuda")
+    ids = torch.zeros_like(keys)
+    scores = ScoreArg("score", torch.ones_like(keys, dtype=torch.uint64), ScorePolicy.ASSIGN)
+    table.insert(keys, ids, scores)
+
+    raw = table.table_storage_
+    owner = raw.new_full((offset + raw.numel() + 16,), 0xA5)
+    table.table_storage_ = owner.narrow(0, offset, raw.numel())
+    table.table_storage_.copy_(raw)
+    # Keys and tags occupy the first nine bytes per slot. Both the scalar
+    # policy and the two-word comparator should evict the same unique minimum.
+    words = table.table_storage_[width * 9:].view(torch.int64).reshape(width, -1)
+    words.fill_(500)
+    victim = 55
+    words[victim, -1] = 1
+    incoming = keys.new_tensor([99999])
+    score = ScoreArg("score", torch.full_like(incoming, 900, dtype=torch.uint64), ScorePolicy.ASSIGN)
+    slot = table.insert(incoming, ids[:1], score)
+    assert slot.item() == victim
+    assert table.table_storage_[:width * 8].view(torch.int64)[victim].item() == incoming.item()
+    assert (owner[:offset] == 0xA5).all() and (owner[-16:] == 0xA5).all()
+
 @pytest.mark.parametrize(
     "n, use_rows, policy",
     [(n, rows, ASSIGN) for n in COUNTS for rows in (False, True)]
