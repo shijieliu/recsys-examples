@@ -425,12 +425,10 @@ def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_w
     caller = torch.cuda.Stream()
     caller.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(caller):
-        sequence = None
-        if width == 128:
-            # Repeat each live occurrence in reverse order, then poison the suffix.
-            reverse = torch.arange(live - 1, -1, -1, device=device).repeat(2)
-            reverse = torch.cat((reverse, _ids([-1, n + 1])))
-            sequence = (reverse, _ids([2 * live]), tids, misses)
+        # Repeat each live occurrence in reverse order, then poison the suffix.
+        reverse = torch.arange(live - 1, -1, -1, device=device).repeat(2)
+        reverse = torch.cat((reverse, _ids([-1, n + 1])))
+        sequence = (reverse, _ids([2 * live]), tids, misses)
         result = exchange_cache_storage(
             cache_map, backing_map, layout(cached), layout(backing_rows), mutation,
             (None, ScorePolicy.GLOBAL_TIMER), const, (staged[0], staged[1], None, pos, count),
@@ -444,9 +442,9 @@ def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_w
         assert bool(found.all())
         assert torch.equal(backing_rows.to(device)[row], truth[-missing:])
     assert result[:3] == (live, n - empty, 0)
-    if width == 128 and not missing and n - empty >= 32768:
+    if (width == 128 or live <= 98304) and not missing and n - empty >= 32768:
         assert result[4] is not None
-        assert torch.equal(result[4][:2 * live], truth[n:][sequence[0][:2 * live]])
+        assert torch.equal(result[4][:2 * live], truth[n:, :128][sequence[0][:2 * live]])
     else:
         assert result[4] is None
     if bounded:

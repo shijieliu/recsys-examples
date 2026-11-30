@@ -438,7 +438,7 @@ struct CacheSequence {
   int64_t capacity, unique_capacity, num_tables;
 };
 
-template <bool Misses>
+template <bool Misses, int RowVectors>
 __device__ void copy_sequence_rows(CacheSequence s, int block, int blocks) {
   constexpr int lanes = 8;
   const int groups = blockDim.x / lanes;
@@ -452,14 +452,15 @@ __device__ void copy_sequence_rows(CacheSequence s, int block, int blocks) {
     if (row < 0) continue;
     CUDA_KERNEL_ASSERT(tid >= 0 && tid < s.num_tables);
     constexpr int bytes = 128 * sizeof(float);
-    const auto *src = reinterpret_cast<const uint8_t *>(s.ptrs[tid]) + row * bytes;
+    const auto *src = reinterpret_cast<const uint8_t *>(s.ptrs[tid]) + row * (RowVectors * sizeof(uint4));
     auto *dst = reinterpret_cast<uint8_t *>(s.out) + i * bytes;
     copy_cache_region(src, dst, bytes, threadIdx.x % lanes, lanes);
   }
 }
 
+template <int RowVectors>
 __global__ void finish_cache_sequence(CacheSequence sequence) {
-  copy_sequence_rows<true>(sequence, blockIdx.x, gridDim.x);
+  copy_sequence_rows<true, RowVectors>(sequence, blockIdx.x, gridDim.x);
 }
 
 // Nearby reads and dirty writes travel in the same worklist. A warp holds
@@ -471,7 +472,7 @@ __global__ void exchange_ordered_rows(
     int exchange_blocks, CacheSequence sequence = {}) {
   if constexpr (GatherHits) {
     if (blockIdx.x >= exchange_blocks) {
-      copy_sequence_rows<false>(sequence, blockIdx.x - exchange_blocks, gridDim.x - exchange_blocks);
+      copy_sequence_rows<false, RowVectors>(sequence, blockIdx.x - exchange_blocks, gridDim.x - exchange_blocks);
       return;
     }
   }
@@ -598,7 +599,8 @@ ExchangeResult exchange_cache_storage(
     check(misses, at::kBool, slot_indices.numel());
     const auto *live = counted_num_valid_ptr(count, values.device());
     TORCH_CHECK(std::get<5>(cache_values) == at::kFloat && std::get<3>(cache_values) == 128 &&
-                std::get<4>(cache_values) == 128 && !std::get<1>(cache_values) &&
+                (values.size(1) == 128 || values.size(1) == 384) &&
+                std::get<4>(cache_values) == values.size(1) && !std::get<1>(cache_values) &&
                 !std::get<2>(cache_values), "sequence output requires uniform FP32 D128 cache rows");
     seq = {reverse.data_ptr<int64_t>(), live, unique_slots, tids.data_ptr<int64_t>(),
            std::get<0>(cache_values).data_ptr<int64_t>(), misses.data_ptr<bool>(),
@@ -818,20 +820,21 @@ ExchangeResult exchange_cache_storage(
                 static_cast<uint4 *>(values.data_ptr()) + prefix * width, remaining,
                 sources.data_ptr<int64_t>(), targets.data_ptr<int64_t>(), victims, grid, seq);
           };
-          if constexpr (width == 32) {
-            if (sequence && seq.capacity && !retain) {
-              // Optional allocation must not fail placement. The ordinary forward
-              // can allocate after all temporary exchange buffers go out of scope.
-              try {
-                sequence_output = at::empty({seq.capacity, 128}, values.options());
-              } catch (const c10::OutOfMemoryError &) {
-                sequence_output.reset();
-              }
-              if (sequence_output) {
-                seq.out = sequence_output->data_ptr<float>();
-                launch(std::true_type{});
-                return;
-              }
+          // For wide optimizer rows the host transfer uses more of the same
+          // memory bandwidth as the gather. Only overlap the gather for the
+          // bounded worklist whose first backing rows have already been read.
+          if (sequence && seq.capacity && !retain && (width == 32 || prefix > 0)) {
+            // Optional allocation can run out of space until the temporary
+            // exchange buffers go out of scope. Forward can allocate later.
+            try {
+              sequence_output = at::empty({seq.capacity, 128}, values.options());
+            } catch (const c10::OutOfMemoryError &) {
+              sequence_output.reset();
+            }
+            if (sequence_output) {
+              seq.out = sequence_output->data_ptr<float>();
+              launch(std::true_type{});
+              return;
             }
           }
           launch(std::false_type{});
@@ -913,7 +916,10 @@ ExchangeResult exchange_cache_storage(
       // All originally missed slots now hold their new values and pins.
       constexpr int threads = 256, rows_per_block = threads / 8;
       const auto blocks = (seq.capacity + rows_per_block - 1) / rows_per_block;
-      finish_cache_sequence<<<blocks, threads, 0, stream>>>(seq);
+      if (short_rows)
+        finish_cache_sequence<32><<<blocks, threads, 0, stream>>>(seq);
+      else
+        finish_cache_sequence<96><<<blocks, threads, 0, stream>>>(seq);
       DEMB_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return {attempted, evicted, refused, std::move(spills), std::move(sequence_output)};

@@ -1332,13 +1332,13 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             if (
                 getattr(prefetch, "__func__", None) is BatchedDynamicEmbeddingTablesV2._default_prefetch
                 and self._storage_layout == StorageLayout.CACHING
-                and self._optimizer_type in (EmbOptimType.SGD, EmbOptimType.EXACT_SGD)
+                and self._optimizer_type in (EmbOptimType.SGD, EmbOptimType.EXACT_SGD, EmbOptimType.ADAM)
                 and self.output_alloc is None
                 and not layout.is_pooling
                 and layout.common_D == 128
                 and self.output_dtype == self._cache._state.emb_dtype == torch.float32
                 and self._cache._state.uniform_value_shape
-                and self._cache._state.value_dim == 128
+                and self._cache._state.value_dim in (128, 384)
                 and self._admitter is None
                 and indices.numel() >= 32768
             ):
