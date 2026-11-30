@@ -463,9 +463,100 @@ __global__ void finish_cache_sequence(CacheSequence sequence) {
   copy_sequence_rows<true, RowVectors>(sequence, blockIdx.x, gridDim.x);
 }
 
+// A warp issues the loads for four rows before consuming any of their data.
+template <int RowVectors>
+__device__ __forceinline__ void copy_exchange_rows(const uint4 *(&src)[4], uint4 *(&dst)[4], int lane) {
+  constexpr int rows_per_warp = 4, stripes = RowVectors / 32;
+  uint4 payload[rows_per_warp][stripes];
+#pragma unroll
+  for (int j = 0; j < rows_per_warp; ++j) {
+    if (!src[j] || !dst[j]) continue;
+    if ((reinterpret_cast<uintptr_t>(src[j]) | reinterpret_cast<uintptr_t>(dst[j])) & 15) {
+#pragma unroll
+      for (int v = 0; v < stripes; ++v) {
+        const int offset = (v * 32 + lane) * sizeof(uint4);
+        memcpy(reinterpret_cast<char *>(dst[j]) + offset,
+               reinterpret_cast<const char *>(src[j]) + offset, sizeof(uint4));
+      }
+      dst[j] = nullptr;
+    } else {
+#pragma unroll
+      for (int v = 0; v < stripes; ++v) {
+        payload[j][v] = src[j][v * 32 + lane];
+      }
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < rows_per_warp; ++j) {
+    if (!src[j] || !dst[j]) continue;
+#pragma unroll
+    for (int v = 0; v < stripes; ++v)
+      dst[j][v * 32 + lane] = payload[j][v];
+  }
+}
+
+// Retain the region-first sort. Within each contiguous window, readers and
+// writers each get a stable list of ordinals and independent warps so a
+// delayed mapped load cannot stall the warp issuing ready dirty writes.
+template <int RowVectors>
+__device__ __forceinline__ void exchange_window_rows(const int64_t *incoming, const int64_t *order, uint4 *staged,
+                                     int64_t n, const int64_t *dirty_sources,
+                                     const int64_t *dirty_targets, int64_t victims, int exchange_blocks) {
+  constexpr int warps = kThreads / 32, rows_per_warp = 4;
+  __shared__ uint64_t ordinals[kThreads];
+  __shared__ int reader_counts[warps];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+  const int64_t size = n + victims;
+  for (int64_t start = int64_t(blockIdx.x) * kThreads; start < size;
+       start += int64_t(exchange_blocks) * kThreads) {
+    const int count = static_cast<int>(size - start < kThreads ? size - start : kThreads);
+    const uint64_t encoded = threadIdx.x < count ? uint64_t(order[start + threadIdx.x]) : 0;
+    const bool read = threadIdx.x < count && !((encoded >> kOrdinalBits) & 1);
+    const unsigned peers = __ballot_sync(0xffffffffu, read);
+    if (!lane) reader_counts[warp] = __popc(peers);
+    __syncthreads();
+    int preceding = __popc(peers & ((1u << lane) - 1)), readers = 0;
+#pragma unroll
+    for (int w = 0; w < warps; ++w) {
+      const int k = reader_counts[w];
+      if (w < warp) preceding += k;
+      readers += k;
+    }
+    if (threadIdx.x < count) {
+      const int destination = read ? preceding : readers + threadIdx.x - preceding;
+      ordinals[destination] = encoded & kOrdinalMask;
+    }
+    __syncthreads();
+    int reader_warps = readers ? warps : 0;
+    if (readers && readers != count)
+      reader_warps = min(warps - 1, max(1, (readers * warps + count / 2) / count));
+    const bool pull = warp < reader_warps;
+    const int active = pull ? reader_warps : warps - reader_warps;
+    const int end = pull ? readers : count;
+    const int begin = pull ? warp : readers + warp - reader_warps;
+    for (int pos = begin; pos < end; pos += active * rows_per_warp) {
+      const uint4 *src[rows_per_warp];
+      uint4 *dst[rows_per_warp];
+#pragma unroll
+      for (int j = 0; j < rows_per_warp; ++j) {
+        const int i = pos + j * active;
+        src[j] = nullptr;
+        dst[j] = nullptr;
+        if (i < end) {
+          const int64_t ix = ordinals[i];
+          src[j] = reinterpret_cast<const uint4 *>(pull ? incoming[ix] : dirty_sources[ix]);
+          dst[j] = pull ? staged + ix * RowVectors : reinterpret_cast<uint4 *>(dirty_targets[ix]);
+        }
+      }
+      copy_exchange_rows<RowVectors>(src, dst, lane);
+    }
+    __syncthreads();
+  }
+}
+
 // Nearby reads and dirty writes travel in the same worklist. A warp holds
 // four rows in flight and each lane copies one vector per 512-byte stripe.
-template <int RowVectors, bool GatherHits = false>
+template <int RowVectors, bool GatherHits, bool SplitDirections>
 __global__ void exchange_ordered_rows(
     const int64_t *incoming, const int64_t *order, uint4 *staged, int64_t n,
     const int64_t *dirty_sources, const int64_t *dirty_targets, int64_t victims,
@@ -476,15 +567,19 @@ __global__ void exchange_ordered_rows(
       return;
     }
   }
+  if constexpr (SplitDirections) {
+    exchange_window_rows<RowVectors>(incoming, order, staged, n, dirty_sources,
+                                     dirty_targets, victims, exchange_blocks);
+    return;
+  }
   constexpr int rows_per_warp = 4, warps = kThreads / 32;
   constexpr int rows_per_tile = rows_per_warp * warps;
-  constexpr int stripes = RowVectors / 32;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int64_t limit = n + victims;
   for (int64_t base = int64_t(blockIdx.x) * rows_per_tile; base < limit;
        base += int64_t(exchange_blocks) * rows_per_tile) {
     const uint4 *src[rows_per_warp];
-    uint4 *dst[rows_per_warp], payload[rows_per_warp][stripes];
+    uint4 *dst[rows_per_warp];
 #pragma unroll
     for (int j = 0; j < rows_per_warp; ++j) {
       const int64_t i = base + j * warps + warp;
@@ -498,31 +593,7 @@ __global__ void exchange_ordered_rows(
         dst[j] = push ? reinterpret_cast<uint4 *>(dirty_targets[index]) : staged + index * RowVectors;
       }
     }
-#pragma unroll
-    for (int j = 0; j < rows_per_warp; ++j) {
-      if (!src[j] || !dst[j]) continue;
-      if ((reinterpret_cast<uintptr_t>(src[j]) | reinterpret_cast<uintptr_t>(dst[j])) & 15) {
-#pragma unroll
-        for (int v = 0; v < stripes; ++v) {
-          const int offset = (v * 32 + lane) * sizeof(uint4);
-          memcpy(reinterpret_cast<char *>(dst[j]) + offset,
-                 reinterpret_cast<const char *>(src[j]) + offset, sizeof(uint4));
-        }
-        dst[j] = nullptr;
-      } else {
-#pragma unroll
-        for (int v = 0; v < stripes; ++v) {
-          payload[j][v] = src[j][v * 32 + lane];
-        }
-      }
-    }
-#pragma unroll
-    for (int j = 0; j < rows_per_warp; ++j) {
-      if (!src[j] || !dst[j]) continue;
-#pragma unroll
-      for (int v = 0; v < stripes; ++v)
-        dst[j][v * 32 + lane] = payload[j][v];
-    }
+    copy_exchange_rows<RowVectors>(src, dst, lane);
   }
 }
 
@@ -815,10 +886,19 @@ ExchangeResult exchange_cache_storage(
             // Preserve the host worklist's original grid and stride. Additional
             // CTAs read only cache slots which prepare has already pinned.
             const int blocks = enabled ? grid + 2 * sms : grid;
-            exchange_ordered_rows<width, enabled><<<blocks, kThreads, 0, stream>>>(
-                incoming.data_ptr<int64_t>(), order.data_ptr<int64_t>(),
-                static_cast<uint4 *>(values.data_ptr()) + prefix * width, remaining,
-                sources.data_ptr<int64_t>(), targets.data_ptr<int64_t>(), victims, grid, seq);
+            const auto exchange = [&](auto split) {
+              constexpr bool independent = decltype(split)::value;
+              exchange_ordered_rows<width, enabled, independent><<<blocks, kThreads, 0, stream>>>(
+                  incoming.data_ptr<int64_t>(), order.data_ptr<int64_t>(),
+                  static_cast<uint4 *>(values.data_ptr()) + prefix * width, remaining,
+                  sources.data_ptr<int64_t>(), targets.data_ptr<int64_t>(), victims, grid, seq);
+            };
+            // Partition large mixed worklists within each 128-row window.
+            // Smaller exchanges retain their four independent rows per warp.
+            if (remaining >= 3 * kMinOrderedVictims && victims >= 3 * kMinOrderedVictims)
+              exchange(std::true_type{});
+            else
+              exchange(std::false_type{});
           };
           // For wide optimizer rows the host transfer uses more of the same
           // memory bandwidth as the gather. Only overlap the gather for the

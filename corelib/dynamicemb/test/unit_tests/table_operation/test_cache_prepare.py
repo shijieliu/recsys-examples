@@ -359,6 +359,7 @@ def test_deferred_cache_exchange(width, reserve, has_victims):
 
 @pytest.mark.parametrize("width,offset_word,n,empty,missing,bounded", [
     (128, 0, 32768, 0, 0, False), (128, 1, 33792, 1, 0, False), (384, 1, 132096, 0, 0, False),
+    (128, 1, 148480, 1, 0, False),
     (128, 0, 65536, 1, 1, False), (128, 0, 65536, 65536, 0, False),
     (128, 0, 65536, 65536, 0, True),
     (384, 0, 68608, 0, 0, False), (384, 1, 68608, 1, 1, False),
