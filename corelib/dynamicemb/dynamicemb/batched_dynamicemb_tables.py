@@ -36,6 +36,9 @@ from dynamicemb.batched_dynamicemb_function import (
     DynamicEmbeddingFunction,
     OutputAlloc,
     PrefetchState,
+    ClaimedHbmSequence,
+    HbmResidencyHint,
+    try_claim_hbm_sequence,
     StorageMode,
     dynamicemb_eval_pooled_forward,
     dynamicemb_eval_sequence_forward,
@@ -682,6 +685,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             option.takes_score_per_key for option in self._dynamicemb_options
         )
         self._prefetch_states: Deque[PrefetchState] = deque()
+        self._hbm_residency = HbmResidencyHint()
         # Hook of the hierarchical dist (shard/hier_output_dist.py, set by
         # HierGroupedEmbeddingsLookup): where to put the sequence lookup
         # output, in training and in eval (OutputAlloc).
@@ -1292,6 +1296,70 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                     self.output_alloc,
                 )
 
+        if self.training and any(not o.training for o in self._dynamicemb_options):
+            raise RuntimeError(
+                "BatchedDynamicEmbeddingTables does not support training when some tables are in eval mode."
+            )
+        eligible_hbm = (
+            self.training
+            and not self._prefetch_states
+            and self._storage_layout == StorageLayout.HBM_ONLY
+            and getattr(self.prefetch, "__func__", None)
+            is BatchedDynamicEmbeddingTablesV2._default_prefetch
+            and self.output_alloc is None
+            and self.pooling_mode == DynamicEmbPoolingMode.NONE
+            and self.common_D == 128
+            and self._storage._state.uniform_value_shape
+            and self._storage._state.emb_dim == 128
+            and self.output_dtype == self._storage._state.emb_dtype == torch.float32
+            and self._admitter is None
+            and scores is None
+            and frequency_counters is None
+            and self._external_storage is None
+            and indices.dtype == torch.int64
+            and indices.is_contiguous()
+            and self._optimizer_type
+            in (EmbOptimType.SGD, EmbOptimType.EXACT_SGD, EmbOptimType.ADAM)
+            and self._storage._state.value_dim in (128, 384)
+            and torch.is_grad_enabled()
+            and self._empty_tensor.requires_grad
+            and os.getenv("DEMB_DETERMINISM_MODE") is None
+            and not torch.are_deterministic_algorithms_enabled()
+            and indices.numel() >= 65536
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        state = None
+        if eligible_hbm:
+            hint = self._hbm_residency
+            if hint.ready():
+                storage = self._storage
+                storage.training = True
+                storage.set_score(
+                    self._reduce_table_scores(
+                        [self._scores[n] for n in self._table_names]
+                    )
+                )
+                storage.collect_table_sizes(non_blocking=True)
+                stride = (
+                    batch_size
+                    if len(self.table_offsets_in_feature) == self.feature_num + 1
+                    else 0
+                )
+                state = try_claim_hbm_sequence(
+                    storage,
+                    indices,
+                    offsets,
+                    self.feature_offsets,
+                    stride,
+                    self._initializer,
+                    self._evict_strategy,
+                    self._table_gate,
+                    hint,
+                )
+                if state is not None:
+                    self._update_score()
+                if not isinstance(state, ClaimedHbmSequence):
+                    hint.missed()
         # Built per call because batch_size comes from the input; see
         # dynamicemb/lookup_layout.py for what the fields mean.
         layout = EmbeddingLayout(
@@ -1321,13 +1389,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 pooling_weights,
             )
 
-        if any([not o.training for o in self._dynamicemb_options]):
-            raise RuntimeError(
-                "BatchedDynamicEmbeddingTables does not support training when some tables are in eval mode."
-            )
-
         immediate = not self._prefetch_states
-        if immediate:
+        if immediate and state is None:
             prefetch = self.prefetch
             if (
                 getattr(prefetch, "__func__", None) is BatchedDynamicEmbeddingTablesV2._default_prefetch
@@ -1345,13 +1408,34 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 # Only a direct call to base prefetch can snapshot current weights.
                 # A prefetch override or a queued batch can update them before forward.
                 self._prefetch(indices, offsets, None, frequency_counters, scores, True)
+            elif eligible_hbm:
+                self._prefetch(
+                    indices,
+                    offsets,
+                    None,
+                    None,
+                    None,
+                    False,
+                    observe_misses=(
+                        hint.observe
+                        if hint.skip == 0 and hint.pending is None
+                        else None
+                    ),
+                )
             else:
-                prefetch(indices, offsets, frequency_counters=frequency_counters, scores=scores)
-        prefetch_state = self._prefetch_states.popleft()
+                prefetch(
+                    indices,
+                    offsets,
+                    frequency_counters=frequency_counters,
+                    scores=scores,
+                )
+        prefetch_state = state if state is not None else self._prefetch_states.popleft()
         try:
             if (
                 immediate
+                and not isinstance(prefetch_state, ClaimedHbmSequence)
                 and prefetch_state.storage_mode == StorageMode.HBM_DIRECT
+                and prefetch_state.sequence_output is None
                 and not layout.is_pooling
                 and self.output_alloc is None
                 and prefetch_state.non_admitted is None
@@ -1457,8 +1541,14 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
     _default_prefetch = prefetch
 
     def _prefetch(
-        self, indices: Tensor, offsets: Tensor, forward_stream: Optional[torch.cuda.Stream],
-        frequency_counters: Optional[Tensor], scores: Optional[Tensor], gather_cache_hits: bool,
+        self,
+        indices: Tensor,
+        offsets: Tensor,
+        forward_stream: Optional[torch.cuda.Stream],
+        frequency_counters: Optional[Tensor],
+        scores: Optional[Tensor],
+        gather_cache_hits: bool,
+        observe_misses=None,
     ) -> None:
         self._check_scores(scores, indices)
         if not self.training:
@@ -1506,6 +1596,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 scores=scores,
                 table_gate=self._table_gate,
                 gather_cache_hits=gather_cache_hits,
+                observe_misses=observe_misses,
             )
         )
         self._update_score()

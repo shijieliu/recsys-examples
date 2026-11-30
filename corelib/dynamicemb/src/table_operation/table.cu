@@ -16,10 +16,16 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 ******************************************************************************/
 
 #include "../cache_batch.cuh"
+#include "../cache_row_copy.cuh"
+#include "../segment_offsets.cuh"
 #include "jit/jit_link.h"
 #include "kernels.cuh"
 #include "table.cuh"
+#include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cuda/atomic>
+
+#include "../hbm_sequence_read.cuh"
 
 namespace dyn_emb {
 
@@ -166,11 +172,220 @@ auto probe_hbm_training(const at::Tensor &keys, const at::Tensor &ranges,
   return std::make_tuple(tids, slots, rows, found);
 }
 
+namespace {
+
+__global__ void release_hbm_owners(const unsigned long long *saved,
+                                   const int64_t *live, int n, int *pins) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n || i >= *live)
+    return;
+  const auto code = saved[i];
+  if (code != ~0ull && (code >> 63))
+    ::atomicSub(pins + ((code >> 32) & 0x7fffffffu), 1);
+}
+void release_claimed_hbm_hits(at::Tensor saved, at::Tensor live,
+                              at::Tensor pins) {
+  auto stream = at::cuda::getCurrentCUDAStream(saved.device().index());
+  release_hbm_owners<<<(saved.numel() + 255) / 256, 256, 0, stream>>>(
+      reinterpret_cast<const unsigned long long *>(saved.data_ptr()),
+      live.data_ptr<int64_t>(), saved.numel(), pins.data_ptr<int>());
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// The status transfer precedes the wide row gather on the caller's stream.
+// A hit-only caller can set up autograd while the output copy is running.
+__global__ void gather_claimed_addresses(const int64_t *addresses, uint8_t *out,
+                                         int64_t capacity, const int *missing) {
+  if (*missing)
+    return;
+  const int64_t i =
+      (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / kEvalLanes;
+  if (i >= capacity)
+    return;
+  const int lane = threadIdx.x % kEvalLanes;
+  auto *src = reinterpret_cast<const uint8_t *>(addresses[i]);
+  if (!src)
+    return;
+  auto *dst = out + i * 512;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if (!(reinterpret_cast<uintptr_t>(src) & 15)) {
+    copy_streamed_eval_512(src, dst, lane);
+    return;
+  }
+#endif
+  copy_cache_region(src, dst, 512, lane, kEvalLanes);
+}
+
+// Bitmap initialization is already ordered before the first slot claim.
+// One block also probes a stratified sample while the other blocks clear it.
+__global__ void clear_and_sample_hbm_rows(EvalTier tier, const uint64_t *keys,
+                                          const int64_t *ranges, int tables,
+                                          int64_t stride, int64_t capacity,
+                                          int *bits, int64_t words, int *status,
+                                          int *host_status) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < words)
+    bits[i] = 0;
+  if (blockIdx.x != 0)
+    return;
+  const int64_t live = min(capacity, ranges[tables * stride]);
+  bool absent = false;
+  if (live > 0) {
+    // A digest absent from its whole bucket proves the key is missing.
+    // A matching digest is only a hint; the full probe checks the key and row.
+    // Each warp reads all 128 digest bytes for one stratified occurrence.
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int64_t at = (int64_t(2 * warp + 1) * live) / 16;
+    const int tid = binary_search_upper_bound(ranges, tables + 1, at, stride);
+    const auto key = keys[at];
+    auto hash = Table::hash(key);
+    int64_t bucket, begin, cap;
+    tier.table.home_bucket(tier.buckets, tid, hash, &bucket, &begin, &cap);
+    if (cap && Table::BucketType::is_valid(key)) {
+      const auto *digest =
+          reinterpret_cast<const uint32_t *>(tier.table[bucket].digests(0));
+      const auto target = Table::BucketType::digest_to_vector(
+          Table::BucketType::hashcode_to_digest(hash));
+      absent = !__any_sync(0xffffffff, __vcmpeq4(digest[lane], target) != 0);
+    } else {
+      absent = true;
+    }
+  }
+  const int skip = __syncthreads_or(absent);
+  if (threadIdx.x == 0) {
+    if (skip && host_status) {
+      cuda::atomic_ref<int, cuda::thread_scope_system>(host_status[0])
+          .store(2, cuda::std::memory_order_release);
+      cuda::atomic_ref<int, cuda::thread_scope_system>(host_status[1])
+          .store(live, cuda::std::memory_order_release);
+    }
+    status[2] = skip;
+    status[0] = skip ? 2 : 0;
+    status[1] = live;
+  }
+}
+
+// Geometry and the tiny host status buffer are reused under the table gate.
+struct HbmClaimPlan {
+  EvalMap tensors;
+  at::Tensor pins;
+  EvalTier tier;
+  at::Tensor host;
+  at::cuda::CUDAEvent ready{cudaEventDisableTiming};
+  int tables;
+  int *mapped_status{nullptr};
+  HbmClaimPlan(EvalMap map, at::Tensor counters)
+      : tensors(std::move(map)), pins(std::move(counters)),
+        tier(eval_tier(tensors, pins.device(),
+                       std::get<0>(std::get<1>(tensors)).numel())),
+        host(at::empty(
+            {2}, at::TensorOptions().dtype(at::kInt).pinned_memory(true))),
+        tables(static_cast<int>(std::get<0>(std::get<1>(tensors)).numel())) {
+    c10::cuda::CUDAGuard guard(pins.device());
+    cudaPointerAttributes attributes{};
+    C10_CUDA_CHECK(cudaPointerGetAttributes(&attributes, host.data_ptr()));
+    mapped_status = static_cast<int *>(attributes.devicePointer);
+    TORCH_CHECK(tables > 0 && pins.scalar_type() == at::kInt &&
+                pins.is_contiguous() && pins.numel() < INT32_MAX &&
+                tier.table.bucket_capacity_ == 128);
+  }
+};
+auto claim_hbm_sequence(HbmClaimPlan &plan, at::Tensor keys, at::Tensor ranges,
+                        int64_t range_step) {
+  c10::cuda::CUDAGuard guard(keys.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const auto &pins = plan.pins;
+  const int64_t n = keys.numel(), words = (pins.numel() + 31) / 32;
+  TORCH_CHECK(keys.device() == pins.device() &&
+              ranges.device() == keys.device() &&
+              keys.scalar_type() == at::kLong && keys.is_contiguous() &&
+              n > 0 && ranges.dim() == 1 && range_step > 0 &&
+              ranges.numel() - 1 == plan.tables * range_step);
+  auto scratch = at::empty({words + 3}, pins.options());
+  auto *missing = scratch.data_ptr<int>() + words;
+  plan.host.data_ptr<int>()[0] = 0;
+  clear_and_sample_hbm_rows<<<std::max<int64_t>(1, (words + 255) / 256), 256, 0,
+                              stream>>>(
+      plan.tier, reinterpret_cast<const uint64_t *>(keys.data_ptr()),
+      ranges.data_ptr<int64_t>(), plan.tables, ranges.stride(0) * range_step, n,
+      scratch.data_ptr<int>(), words, missing, plan.mapped_status);
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  // Allocate every per-call result before the first kernel that can take a pin.
+  auto output = at::empty({n, 128}, keys.options().dtype(at::kFloat));
+  auto saved = at::empty_like(keys), addresses = at::empty_like(keys);
+  // Both status words have a single GPU writer. The caller reads them only
+  // after the probe's completion event; the gate serializes plan reuse.
+  lookup_hbm_embedding_rows_kernel<true, true, true>
+      <<<(n + 255) / 256, 256, 0, stream>>>(
+          plan.tier, reinterpret_cast<const uint64_t *>(keys.data_ptr()),
+          ranges.data_ptr<int64_t>(), nullptr, n, 4, nullptr, nullptr, nullptr,
+          0, plan.tables, ranges.stride(0) * range_step,
+          addresses.data_ptr<int64_t>(), nullptr,
+          reinterpret_cast<uint32_t *>(scratch.data_ptr()),
+          pins.data_ptr<int>(),
+          reinterpret_cast<unsigned long long *>(saved.data_ptr()), missing,
+          plan.mapped_status);
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  if (!plan.mapped_status)
+    C10_CUDA_CHECK(cudaMemcpyAsync(plan.host.data_ptr(), missing,
+                                   2 * sizeof(int), cudaMemcpyDeviceToHost,
+                                   stream));
+  plan.ready.record(stream);
+  gather_claimed_addresses<<<(n + 31) / 32, 256, 0, stream>>>(
+      addresses.data_ptr<int64_t>(),
+      reinterpret_cast<uint8_t *>(output.data_ptr()), n, missing);
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  plan.ready.synchronize();
+  return std::make_tuple(output, saved, plan.host.data_ptr<int>()[0] != 0,
+                         plan.host.data_ptr<int>()[1], scratch,
+                         plan.host.data_ptr<int>()[0] == 2);
+}
+
+__global__ void collect_claimed_hits(const uint64_t *saved,
+                                     const int64_t *inverse,
+                                     const int64_t *live, int n,
+                                     const int64_t *buckets,
+                                     const int64_t *tids, int64_t *slots,
+                                     int64_t *rows, bool *found) {
+  const int i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n || i >= *live)
+    return;
+  const uint64_t s = saved[i];
+  if (s == ~0ull || !(s >> 63))
+    return;
+  const int64_t uid = inverse[i];
+  found[uid] = true;
+  slots[uid] = int64_t((s >> 32) & 0x7fffffffu) - 128 * buckets[tids[uid]];
+  rows[uid] = uint32_t(s);
+}
+auto collect_hbm_hits(at::Tensor saved, at::Tensor inverse, at::Tensor live,
+                      at::Tensor buckets, at::Tensor tids) {
+  auto slots = at::full_like(inverse, -1);
+  auto rows = at::full_like(inverse, -1);
+  auto found = at::zeros_like(inverse, inverse.options().dtype(at::kBool));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  collect_claimed_hits<<<(saved.numel() + 255) / 256, 256, 0, stream>>>(
+      reinterpret_cast<const uint64_t *>(saved.data_ptr()),
+      inverse.data_ptr<int64_t>(), live.data_ptr<int64_t>(), saved.numel(),
+      buckets.data_ptr<int64_t>(), tids.data_ptr<int64_t>(),
+      slots.data_ptr<int64_t>(), rows.data_ptr<int64_t>(),
+      found.data_ptr<bool>());
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  return std::make_tuple(tids, slots, rows, found);
+}
+} // namespace
 } // namespace dyn_emb
 
 namespace py = pybind11;
 
 void bind_table_operation(py::module &m) {
+  m.def("claim_hbm_sequence", &dyn_emb::claim_hbm_sequence);
+  py::class_<dyn_emb::HbmClaimPlan>(m, "HbmClaimPlan")
+      .def(py::init<dyn_emb::EvalMap, at::Tensor>());
+  m.def("collect_hbm_hits", &dyn_emb::collect_hbm_hits);
+
+  m.def("release_claimed_hbm_hits", &dyn_emb::release_claimed_hbm_hits);
+
   m.def("probe_hbm_training", &dyn_emb::probe_hbm_training,
         "Probe distinct keys under the training table gate, refresh timestamps and pin hits.",
         py::arg("unique_keys"), py::arg("unique_offsets"), py::arg("map"),

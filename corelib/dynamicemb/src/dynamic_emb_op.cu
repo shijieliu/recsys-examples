@@ -29,14 +29,17 @@ All rights reserved. # SPDX-License-Identifier: Apache-2.0
 #include "lookup_kernel.cuh"
 #include "pooled_layout.cuh"
 #include "torch_utils.h"
-#include <variant>
 #include "utils.h"
 #include <c10/cuda/CUDAGuard.h>
 #include <cstdint>
+#include <cub/device/device_scan.cuh>
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 #include <torch/torch.h>
+#include <variant>
 
 #include "table_operation/types.cuh"
 
@@ -794,6 +797,97 @@ reduce_grads_impl(at::Tensor inverse_index, at::Tensor grads, int64_t num_unique
   return bounded && !cache_sgd ? unique_grads.narrow(0, 0, num_unique) : unique_grads;
 }
 
+// The first claimant already set exactly one bit per unique flat slot.
+struct ClaimedPopcount {
+  __device__ int operator()(uint32_t word) const { return __popc(word); }
+};
+__global__ void rank_claimed_slots(
+    const uint64_t *saved, const uint32_t *bits, const int *ranks, int nwords,
+    int64_t live, int n, LinearBucketTable<LinearBucket<int64_t>> table,
+    const int64_t *bounds, int tables, uint64_t *order, int64_t *unique,
+    int64_t *tids, int64_t *slots, int64_t *rows, int64_t *num_unique) {
+  const int i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i == 0)
+    *num_unique = ranks[nwords - 1] + __popc(bits[nwords - 1]);
+  if (i >= n)
+    return;
+  int uid = n - 1;
+  if (i < live) {
+    const auto record = saved[i];
+    const int flat = (record >> 32) & 0x7fffffffu;
+    const int word = flat >> 5;
+    uid = ranks[word] + __popc(bits[word] & ((1u << (flat & 31)) - 1u));
+    if (record >> 63) {
+      int t = 0;
+      while (t + 1 < tables && bounds[t + 1] <= flat / 128)
+        ++t;
+      if (unique)
+        unique[uid] = *table[flat / 128].keys(flat % 128);
+      rows[uid] = uint32_t(record);
+      tids[uid] = t;
+      slots[uid] = int64_t(flat) - bounds[t] * 128;
+    }
+  }
+  order[i] = (uint64_t(uid) << 32) | uint32_t(i);
+}
+auto reduce_claimed_hbm(at::Tensor saved, at::Tensor storage, int64_t live,
+                        at::Tensor bounds, int64_t nslots, at::Tensor bitmap,
+                        at::Tensor grads, bool refresh) {
+  const int64_t n = saved.numel();
+  TORCH_CHECK(n && n < INT_MAX && nslots > 0 && nslots < INT_MAX &&
+              grads.size(0) == n && grads.size(1) == 128 &&
+              grads.scalar_type() == at::kFloat);
+  const int grid = (n + 255) / 256, nwords = (nslots + 31) / 32;
+  auto device = saved.device();
+  TORCH_CHECK(bitmap.numel() >= nwords);
+  auto *bits = reinterpret_cast<const uint32_t *>(bitmap.data_ptr());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  auto order = at::empty_like(saved), sorted = at::empty_like(order);
+  auto *before = reinterpret_cast<uint64_t *>(order.data_ptr()),
+       *after = reinterpret_cast<uint64_t *>(sorted.data_ptr());
+  auto unique = at::empty({refresh ? n : 0}, saved.options()),
+       tids = at::empty_like(saved), slots = at::empty_like(saved),
+       rows = at::empty_like(saved), count = at::empty({1}, saved.options());
+  size_t sort_bytes = 0, scan_bytes = 0;
+  const int end_bit = 64 - __builtin_clzll(n > 1 ? n - 1 : 1);
+  auto sort = [&](void *p) {
+    return cub::DeviceRadixSort::SortKeys(p, sort_bytes, before, after, int(n),
+                                          32, 32 + end_bit, stream);
+  };
+  auto weights = thrust::make_transform_iterator(bits, ClaimedPopcount{});
+  auto ranks = at::empty({nwords}, saved.options().dtype(at::kInt));
+  auto scan = [&](void *p) {
+    return cub::DeviceScan::ExclusiveSum(p, scan_bytes, weights,
+                                         ranks.data_ptr<int>(), nwords, stream);
+  };
+  C10_CUDA_CHECK(sort(nullptr));
+  C10_CUDA_CHECK(scan(nullptr));
+  auto temp = at::empty({int64_t(std::max(sort_bytes, scan_bytes))},
+                        saved.options().dtype(at::kByte));
+  C10_CUDA_CHECK(scan(temp.data_ptr()));
+  rank_claimed_slots<<<grid, 256, 0, stream>>>(
+      reinterpret_cast<const uint64_t *>(saved.data_ptr()), bits,
+      ranks.data_ptr<int>(), nwords, live, n,
+      LinearBucketTable<LinearBucket<int64_t>>(storage.data_ptr<uint8_t>(),
+                                               nslots / 128, 128, 1, nullptr),
+      bounds.data_ptr<int64_t>(), bounds.numel() - 1, before,
+      refresh ? unique.data_ptr<int64_t>() : nullptr, tids.data_ptr<int64_t>(),
+      slots.data_ptr<int64_t>(), rows.data_ptr<int64_t>(),
+      count.data_ptr<int64_t>());
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  C10_CUDA_CHECK(sort(temp.data_ptr()));
+  auto infos = at::empty({n * int64_t(sizeof(GradInfo<int64_t>))},
+                         saved.options().dtype(at::kByte));
+  unpack_sequence_gradient_rows<<<grid, 256, 0, stream>>>(
+      after, order.data_ptr<int64_t>(), get_pointer<GradInfo<int64_t>>(infos),
+      n);
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  auto summed = at::empty({n, 128}, grads.options());
+  LocalReduce<int64_t> reduce(device, n, 128, DataType::Float32);
+  reduce.local_reduce(grads, summed, infos, order, stream);
+  return std::make_tuple(summed, unique, tids, slots, rows, count);
+}
+
 at::Tensor reduce_grads(at::Tensor inverse, at::Tensor grads, int64_t capacity,
                         int batch_size, int64_t out_dim, const std::optional<at::Tensor> &offsets,
                         const std::optional<at::Tensor> &D_offsets, PoolingMode mode,
@@ -1527,6 +1621,7 @@ void bind_dyn_emb_op(py::module &m) {
       "Every capacity of the hierarchical dist stays below this many entries");
 
   m.def("reduce_pooled_cache_sgd", &reduce_pooled_cache_sgd);
+  m.def("reduce_claimed_hbm", &reduce_claimed_hbm);
   m.def("reduce_grads", &reduce_grads, "reduce grads",
         py::arg("inverse_index"), py::arg("grads"), py::arg("num_unique"),
         py::arg("batch_size"), py::arg("out_dim"),

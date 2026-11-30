@@ -33,6 +33,7 @@ from dynamicemb.key_value_table import (
     _append_evicted,
     _cache_value_layout,
     _backing_lookup_map,
+    _eval_row_map,
     _find_keys,
     _lookup_keys,
     eval_lookup,
@@ -65,6 +66,11 @@ from dynamicemb_extensions import (
     get_table_range,
     prepare_cache_lookup,
     probe_hbm_training,
+    claim_hbm_sequence,
+    collect_hbm_hits,
+    release_claimed_hbm_hits,
+    reduce_claimed_hbm,
+    HbmClaimPlan,
     normal_init_hbm_rows,
     ScorePolicy,
     reduce_grads,
@@ -177,6 +183,72 @@ class StorageMode(Enum):
     DEFAULT = auto()
     CACHE = auto()
     HBM_DIRECT = auto()
+
+
+class HbmResidencyHint:
+    """Enable speculation only after two finished ordinary batches contained no misses."""
+
+    def __init__(self):
+        self.zero_batches = 0
+        self.pending = None
+        self.skip = 2
+        self.plan = None
+
+    def __reduce__(self):
+        return (type(self), ())
+
+    def ready(self):
+        if self.skip:
+            self.skip -= 1
+            return False
+        if self.pending is not None:
+            event, host = self.pending
+            if not event.query():
+                self.skip = 2
+                return False
+            self.pending = None
+            if host.item() != 0:
+                self.missed()
+                return False
+            self.zero_batches += 1
+        return self.zero_batches >= 2
+
+    def observe(self, count):
+        stream = torch.cuda.current_stream(count.device)
+        host = torch.empty(1, dtype=count.dtype, device="cpu", pin_memory=True)
+        host.copy_(count, non_blocking=True)
+        event = torch.cuda.Event()
+        event.record(stream)
+        self.pending = (event, host)
+
+    def missed(self):
+        # Cold runs sample at most once per eight batches. Following one hit-only
+        # sample, verify the next batch before attempting the direct lookup.
+        self.zero_batches = 0
+        self.pending = None
+        self.skip = 8
+
+
+@dataclass
+class ClaimedHbmSequence:
+    hash_storage: torch.Tensor
+    live_count: int
+    bitmap: torch.Tensor
+    saved: torch.Tensor
+    buckets: torch.Tensor
+    capacity: int
+    output: torch.Tensor
+    generation: int
+
+    def record_stream(self, stream):
+        for value in (
+            self.hash_storage,
+            self.bitmap,
+            self.saved,
+            self.buckets,
+            self.output,
+        ):
+            value.record_stream(stream)
 
 
 @dataclass
@@ -647,7 +719,14 @@ def _prefetch_hbm_direct_path(
     admitter: Optional[MultiTableAdmitter],
     key_scores: Optional[torch.Tensor] = None,
     fixed_gated_table: bool = False,
-) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]], torch.Tensor, torch.Tensor]:
+    claimed_hits=None,
+    observe_misses=None,
+) -> Tuple[
+    torch.Tensor,
+    Optional[Tuple[torch.Tensor, torch.Tensor]],
+    torch.Tensor,
+    torch.Tensor,
+]:
     """HBM-direct prefetch with counter protection.
 
     Only admitted keys are inserted.  Non-admitted keys get slot_indices = -1
@@ -706,14 +785,22 @@ def _prefetch_hbm_direct_path(
             # The gate orders every prefetch and erase on the device. Only
             # backward can touch these slots concurrently, to release pins.
             with torch.cuda.nvtx.range("op:storage_find"):
-                unique_table_ids, slot_indices, rows, found = probe_hbm_training(
-                    unique_keys, unique_offsets, _backing_lookup_map(state), table._ref_counter
-                )
+                if claimed_hits is None:
+                    unique_table_ids, slot_indices, rows, found = probe_hbm_training(
+                        unique_keys,
+                        unique_offsets,
+                        _backing_lookup_map(state),
+                        table._ref_counter,
+                    )
+                else:
+                    unique_table_ids, slot_indices, rows, found = claimed_hits
                 try:
                     num_missing, missing_indices, missing = flagged_compact(
                         found, [unique_keys, unique_table_ids], num_unique, invert=True
                     )
                     missing_keys, missing_table_ids = missing
+                    if observe_misses is not None:
+                        observe_misses(num_missing)
                 except Exception:
                     storage.decrement_counter(slot_indices, unique_table_ids, num_valid=num_unique)
                     raise
@@ -856,9 +943,130 @@ def _prefetch_hbm_direct_path(
         )
         if rows is not slot_indices:
             gather_embedding(
-                new_rows, rows, out_row=admitted_unique_positions, num_valid=num_admitted
+                new_rows,
+                rows,
+                out_row=admitted_unique_positions,
+                num_valid=num_admitted,
             )
         return slot_indices, non_admitted, rows, unique_table_ids
+
+
+def try_claim_hbm_sequence(
+    storage,
+    indices,
+    offsets,
+    feature_offsets,
+    stride,
+    initializer,
+    evict_strat,
+    table_gate,
+    hint,
+):
+    """Try the immediate sequence fast path while the current table owns its pins."""
+    if not isinstance(table_gate, TableAccessGate):
+        return None
+    with table_gate(immediate_same_stream=True):
+        if storage.can_expand():
+            return None
+        state = storage._state
+        table = state.key_index_map
+        pins = table._ref_counter
+        if (
+            state.training
+            and state.score_policy.policy == ScorePolicy.GLOBAL_TIMER
+            and table.bucket_capacity_ == 128
+            and table.num_scores_ == 1
+            and not table.enable_overflow_
+            and table.rows_ is not None
+            and pins is not None
+            and 0 < pins.numel() < 2**31 - 1
+            and indices.numel() < 2**31 - 1
+            and table.table_storage_.data_ptr() % 16 == 0
+        ):
+            # Growth replaces the hash map. Extending only value storage updates
+            # table_ptrs_dev in place; the native view reads its current contents.
+            if (
+                hint.plan is None
+                or hint.table is not table
+                or hint.generation != state.key_map_generation
+                or hint.ptrs is not state.table_ptrs_dev
+                or hint.rows is not table.rows_
+                or hint.pins is not pins
+                or hint.width != state.value_dim
+            ):
+                hint.plan = HbmClaimPlan(_eval_row_map(state), pins)
+                hint.table, hint.ptrs, hint.rows, hint.pins = (
+                    table,
+                    state.table_ptrs_dev,
+                    table.rows_,
+                    pins,
+                )
+                hint.generation, hint.width = state.key_map_generation, state.value_dim
+            ranges = offsets if stride else get_table_range(offsets, feature_offsets)
+            output, saved, missing, live_count, bitmap, skipped = claim_hbm_sequence(
+                hint.plan, indices, ranges.long(), stride or 1
+            )
+            if skipped:
+                return None
+            if not missing:
+                return ClaimedHbmSequence(
+                    table.table_storage_,
+                    live_count,
+                    bitmap,
+                    saved,
+                    table.table_bucket_offsets_,
+                    pins.numel(),
+                    output,
+                    state.key_map_generation,
+                )
+            # Same unique ordering and initializer as the existing miss path.
+            # The direct reader already scored and pinned all original hits.
+            ranges = ranges[::stride].long() if stride else ranges.long()
+            live = ranges[-1:]
+            try:
+                uk, reverse, offsets_u, freq = segmented_unique(
+                    indices,
+                    ranges.contiguous(),
+                    EvictStrategy(evict_strat.value) if evict_strat else None,
+                )
+                count = offsets_u[-1:]
+                tids = expand_table_ids_cuda(offsets_u, uk.numel())
+                claimed = collect_hbm_hits(
+                    saved, reverse, live, table.table_bucket_offsets_, tids
+                )
+            except Exception:
+                release_claimed_hbm_hits(saved, live, pins)
+                raise
+            slots, rejected, rows, tids = _prefetch_hbm_direct_path(
+                storage,
+                uk,
+                offsets_u,
+                count,
+                state.emb_dim,
+                state.value_dim,
+                initializer,
+                freq,
+                None,
+                fixed_gated_table=True,
+                claimed_hits=claimed,
+            )
+            # The speculative gather skipped the whole batch on a genuine miss.
+            # Gather all physical values once, after insertion and initialization.
+            load_from_flat_by(state, rows, tids, reverse, output, num_valid=live)
+            return PrefetchState(
+                unique_keys=uk,
+                reverse_indices=reverse,
+                unique_table_ids=tids,
+                lfu_accumulated_frequency=freq,
+                storage_mode=StorageMode.HBM_DIRECT,
+                slot_indices=slots,
+                num_unique=count,
+                num_input=live,
+                scores_are_frequencies=False,
+                value_row_indices=rows,
+                key_map_generation=state.key_map_generation,
+                sequence_output=output,
+            )
 
 
 def dynamicemb_prefetch(
@@ -876,6 +1084,7 @@ def dynamicemb_prefetch(
     scores: Optional[torch.Tensor] = None,
     table_gate: Optional[Callable[[], ContextManager]] = None,
     gather_cache_hits: bool = False,
+    observe_misses=None,
 ) -> PrefetchState:
     """Unified prefetch for all storage types (cache, HBM-direct, generic).
 
@@ -1004,7 +1213,9 @@ def dynamicemb_prefetch(
                     lfu_accumulated_frequency,
                     admitter,
                     key_scores=unique_scores,
-                    fixed_gated_table=isinstance(table_gate, TableAccessGate) and not may_grow,
+                    fixed_gated_table=isinstance(table_gate, TableAccessGate)
+                    and not may_grow,
+                    observe_misses=observe_misses,
                 )
                 key_map_generation = storage._state.key_map_generation
 
@@ -1289,6 +1500,20 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
         output_alloc: Optional[OutputAlloc] = None,
     ):
         with torch.cuda.nvtx.range("DynamicEmbeddingFunction.forward"):
+            if isinstance(prefetch_state, ClaimedHbmSequence):
+                # Keep only the backward inputs. The output has this autograd
+                # function as its grad_fn and must not be held by its own tape.
+                ctx.claimed = (
+                    prefetch_state.saved,
+                    prefetch_state.hash_storage,
+                    prefetch_state.live_count,
+                    prefetch_state.buckets,
+                    prefetch_state.capacity,
+                    prefetch_state.bitmap,
+                    prefetch_state.generation,
+                )
+                ctx.storage, ctx.optimizer = storage, optimizer
+                return prefetch_state.output
             max_emb_dim = storage.max_embedding_dim()
             max_val_dim = storage.max_value_dim()
             emb_dtype = storage.embedding_dtype()
@@ -1481,6 +1706,49 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
     @guard_host_adam_backward
     def backward(ctx, grads):
         with torch.cuda.nvtx.range("DynamicEmbeddingFunction.backward"):
+            claimed = getattr(ctx, "claimed", None)
+            if claimed is not None:
+                optimizer, storage = ctx.optimizer, ctx.storage
+                state = storage._state
+                grads = grads.contiguous()
+                if optimizer.need_gradient_clipping():
+                    optimizer.clip_gradient(grads)
+                (
+                    summed,
+                    ctx.unique_keys,
+                    ctx.unique_table_ids,
+                    ctx.slot_indices,
+                    rows,
+                    ctx.num_unique,
+                ) = reduce_claimed_hbm(
+                    *claimed[:6],
+                    grads,
+                    state.key_map_generation != claimed[6],
+                )
+                optimizer.step()
+                ctx.key_map_generation = claimed[6]
+                refresh_slots_after_rehash(state, ctx)
+                optimizer.fused_update_for_flat_table(
+                    summed,
+                    rows,
+                    state.table_ptrs_dev,
+                    ctx.unique_table_ids,
+                    state.table_value_dims,
+                    state.table_emb_dims,
+                    state.max_emb_dim,
+                    state.all_dims_vec4,
+                    state.emb_dtype,
+                    num_valid=ctx.num_unique,
+                )
+                release_slot_pins(
+                    None,
+                    storage,
+                    StorageMode.HBM_DIRECT,
+                    ctx.slot_indices,
+                    ctx.unique_table_ids,
+                    num_valid=ctx.num_unique,
+                )
+                return (None,) * 12
             cache = ctx.cache
             storage = ctx.storage
             optimizer = ctx.optimizer
