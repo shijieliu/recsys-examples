@@ -224,7 +224,7 @@ __global__ void place_cache_with_reads(CacheReadPrefix prefix,
 }
 
 template <bool ReadPrefix, typename Table>
-__global__ void rank_cache_victims(Table table, const int32_t *pins,
+__global__ void rank_cache_victims(Table table, const int32_t *pins, int *sizes,
                                    int64_t bound, const int64_t *count, int64_t buckets,
                                    RankedCacheLru ranked, const int64_t *backing_count,
                                    int64_t *status, CacheReadPrefix prefix) {
@@ -250,6 +250,19 @@ __global__ void rank_cache_victims(Table table, const int32_t *pins,
   if (ranked.limit == kShortList && n < buckets) {
     if (threadIdx.x == 0) ranked.tickets[bid] = ranked.limit;
     return;
+  }
+  // When few keys arrive per bucket, most partially filled buckets admit
+  // their requests in empty slots. If a concentrated or concurrent insert
+  // fills a bucket, exhausted tickets select the exact current LRU fallback.
+  if (ranked.limit == kShortList && n < 8 * buckets) {
+    __shared__ int has_space;
+    if (threadIdx.x == 0) {
+      cuda::atomic_ref<int, cuda::thread_scope_device> used(sizes[bid]);
+      has_space = used.load(cuda::memory_order_relaxed) < kBucketSize;
+      if (has_space) ranked.tickets[bid] = ranked.limit;
+    }
+    __syncthreads();
+    if (has_space) return;
   }
   if (threadIdx.x == 0) ranked.tickets[bid] = 0;
   using Bucket = typename Table::BucketType;
@@ -335,7 +348,7 @@ std::optional<EvictionResult> try_ranked_cache_reservation(
       constexpr bool read = decltype(read_prefix)::value;
       const auto blocks = buckets + (read ? prefix.blocks : 0);
       rank_cache_victims<read><<<blocks, kThreads, 0, stream>>>(
-          table, pins_ptr, n, live, buckets, ranked, backing_count.data_ptr<int64_t>(), status_ptr, prefix);
+          table, pins_ptr, sizes.data_ptr<int>(), n, live, buckets, ranked, backing_count.data_ptr<int64_t>(), status_ptr, prefix);
     };
     if (prefix.blocks) launch_rank(std::true_type{});
     else launch_rank(std::false_type{});

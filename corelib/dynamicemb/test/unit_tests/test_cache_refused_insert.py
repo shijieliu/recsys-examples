@@ -212,7 +212,8 @@ def test_dense_reservation_evicts_oldest_unpinned_rows(monkeypatch, half):
     ("num_misses", "scores"),
     [(8, "ascending"), (96, "ascending"), (31, "equal"),
      (31, "shared_bits"), (31, "wide"), (31, "cross_word"), (31, "epoch_boundary"),
-     (32, "window32"), (32, "window128"), (32, "window129")],
+     (32, "window32"), (32, "window128"), (32, "window129"),
+     (31, "stale_equal"), (96, "stale_ascending")],
 )
 def test_sparse_cache_reservation_keeps_oldest_unpinned_order(monkeypatch, num_misses, scores):
     monkeypatch.delenv("DEMB_DETERMINISM_MODE", raising=False)
@@ -231,7 +232,7 @@ def test_sparse_cache_reservation_keeps_oldest_unpinned_order(monkeypatch, num_m
         model(old, old.new_tensor([0, old.numel()]))
     prefetch(model, old[:25])
     score = torch.arange(CACHE_ROWS, device=old.device)
-    if scores == "equal":
+    if scores in ("equal", "stale_equal"):
         score.zero_()
     elif scores == "shared_bits":
         score = (1 << 40) | ((score % 19) << 10) | 5
@@ -264,7 +265,16 @@ def test_sparse_cache_reservation_keeps_oldest_unpinned_order(monkeypatch, num_m
 
     # Capacity >=4096 selects the cooperative reservation, while the exact
     # device count is only num_misses and the spare suffix is uninitialized.
-    prefetch(model, incoming.repeat((4096 + num_misses - 1) // num_misses))
+    if scores.startswith("stale_"):
+        # Model an occupancy snapshot taken before another writer filled these
+        # slots. Every physical slot is occupied, so the slow path must still
+        # evict exactly the oldest unpinned keys and preserve equal-score ties.
+        table.bucket_sizes[0] -= num_misses
+    try:
+        prefetch(model, incoming.repeat((4096 + num_misses - 1) // num_misses))
+    finally:
+        if scores.startswith("stale_"):
+            table.bucket_sizes[0] += num_misses
     readonly = ScoreArg(name, None, ScorePolicy.CONST)
     _, present, _ = table.lookup(old, tids, readonly)
     torch.testing.assert_close(present, expected)
