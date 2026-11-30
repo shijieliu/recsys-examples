@@ -211,7 +211,7 @@ def test_dense_reservation_evicts_oldest_unpinned_rows(monkeypatch, half):
 @pytest.mark.parametrize(
     ("num_misses", "scores"),
     [(8, "ascending"), (96, "ascending"), (31, "equal"),
-     (31, "shared_bits"), (31, "wide"), (31, "cross_word"),
+     (31, "shared_bits"), (31, "wide"), (31, "cross_word"), (31, "epoch_boundary"),
      (32, "window32"), (32, "window128"), (32, "window129")],
 )
 def test_sparse_cache_reservation_keeps_oldest_unpinned_order(monkeypatch, num_misses, scores):
@@ -239,6 +239,11 @@ def test_sparse_cache_reservation_keeps_oldest_unpinned_order(monkeypatch, num_m
         score = ((score % 3) << 36) | (score % 19)
     elif scores == "cross_word":
         score = (1 << 33) - 2048 + (score * 71 % 4096)
+    elif scores == "epoch_boundary":
+        # Many equal low scores force the radix fallback. Values straddle
+        # bit 63 and span more than 32 bits but share 32 trailing zero bits.
+        score = (score % 4) * (1 << 32) - 2 * (1 << 32)
+        score = score ^ torch.iinfo(torch.int64).min
     elif scores.startswith("window"):
         # The first 25 rows are pinned. Give the given number of eligible
         # slots the same low unsigned score, crossing the sign bit for the

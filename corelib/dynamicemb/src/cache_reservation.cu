@@ -64,7 +64,7 @@ struct MergeLruRange {
 
 __device__ bool select_short_lru(const ScoreType (&scores)[kSlotsPerThread],
                                  const int (&slots)[kSlotsPerThread],
-                                 const RankedCacheLru &ranked, int64_t bid) {
+                                 const RankedCacheLru &ranked, int64_t bid, ScoreType &low) {
   using Reduce = cub::BlockReduce<LruRange, kThreads>;
   using Scan = cub::BlockScan<int, kThreads>;
   constexpr int candidates_per_lane = 4;
@@ -87,7 +87,7 @@ __device__ bool select_short_lru(const ScoreType (&scores)[kSlotsPerThread],
   const auto extrema = Reduce(temp.reduce).Reduce(local, MergeLruRange{});
   if (!threadIdx.x) range = extrema;
   __syncthreads();
-  const auto low = range.min;
+  low = range.min;
   const auto span = range.min == UINT64_MAX ? 0 : range.max - low;
   // Start with the lowest 3/64 of the observed score span. This window fits
   // in one warp on typical training batches. Its actual count must be at
@@ -133,43 +133,30 @@ __device__ bool select_short_lru(const ScoreType (&scores)[kSlotsPerThread],
   return false;
 }
 
-// Find the contiguous range of score bits that varies within the bucket.
-// Global-timer scores frequently differ in fewer than 32 bits across all of
-// the eligible residents. Sorting just those bits preserves the complete LRU
-// order and avoids the full 64-bit block sort for a short victim list.
-struct LruBits {
-  ScoreType all, any;
-};
-
-struct MergeLruBits {
-  __device__ LruBits operator()(LruBits a, LruBits b) const {
-    return {a.all & b.all, a.any | b.any};
-  }
+// The absolute timestamps may straddle any binary boundary. Sort their
+// distance from the oldest eligible score so that shifting the clock epoch
+// cannot widen the radix key. Shared trailing zero bits can also be omitted.
+struct MergeScoreBits {
+  __device__ ScoreType operator()(ScoreType a, ScoreType b) const { return a | b; }
 };
 
 __device__ bool rank_short_lru(ScoreType (&scores)[kSlotsPerThread],
                                int (&slots)[kSlotsPerThread],
-                               const RankedCacheLru &ranked, int64_t bid) {
-  using Reduce = cub::BlockReduce<LruBits, kThreads>;
+                               const RankedCacheLru &ranked, int64_t bid, ScoreType low) {
+  using Reduce = cub::BlockReduce<ScoreType, kThreads>;
   using Sort = cub::BlockRadixSort<uint32_t, kThreads, kSlotsPerThread, int>;
   __shared__ union {
     typename Reduce::TempStorage reduce;
     typename Sort::TempStorage sort;
   } temp;
-  __shared__ ScoreType common;
   __shared__ int shift, bits;
-  LruBits local{UINT64_MAX, 0};
+  ScoreType local = 0;
 #pragma unroll
   for (int j = 0; j < kSlotsPerThread; ++j) {
-    if (scores[j] != UINT64_MAX) {
-      local.all &= scores[j];
-      local.any |= scores[j];
-    }
+    if (scores[j] != UINT64_MAX) local |= scores[j] - low;
   }
-  const auto range = Reduce(temp.reduce).Reduce(local, MergeLruBits{});
+  const auto varying = Reduce(temp.reduce).Reduce(local, MergeScoreBits{});
   if (threadIdx.x == 0) {
-    common = range.all;
-    const auto varying = range.all == UINT64_MAX ? ScoreType{0} : range.all ^ range.any;
     shift = varying ? __ffsll(varying) - 1 : 0;
     bits = varying ? 64 - __clzll(varying) - shift : 0;
   }
@@ -180,13 +167,13 @@ __device__ bool rank_short_lru(ScoreType (&scores)[kSlotsPerThread],
 #pragma unroll
   for (int j = 0; j < kSlotsPerThread; ++j)
     narrow[j] = scores[j] == UINT64_MAX ? sentinel :
-        static_cast<uint32_t>((scores[j] ^ common) >> shift);
+        static_cast<uint32_t>((scores[j] - low) >> shift);
   Sort(temp.sort).SortBlockedToStriped(narrow, slots, 0, bits + 1);
   if (threadIdx.x < kShortList) {
     const int64_t at = bid * kShortList + threadIdx.x;
     ranked.slots[at] = slots[0];
     ranked.scores[at] = narrow[0] == sentinel ? UINT64_MAX :
-        common | (ScoreType(narrow[0]) << shift);
+        low + (ScoreType(narrow[0]) << shift);
   }
   return true;
 }
@@ -283,9 +270,12 @@ __global__ void rank_cache_victims(Table table, const int32_t *pins,
     slots[j] = slot;
     scores[j] = available ? *bucket.reduction_score(slot) : UINT64_MAX;
   }
-  if (ranked.limit == kShortList &&
-      (select_short_lru(scores, slots, ranked, bid) || rank_short_lru(scores, slots, ranked, bid)))
-    return;
+  if (ranked.limit == kShortList) {
+    ScoreType low;
+    if (select_short_lru(scores, slots, ranked, bid, low) ||
+        rank_short_lru(scores, slots, ranked, bid, low))
+      return;
+  }
   // Equal timestamps preserve the scalar reducer's physical slot tie-break.
   Sort(temp).SortBlockedToStriped(scores, slots);
 #pragma unroll
