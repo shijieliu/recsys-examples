@@ -217,6 +217,33 @@ __device__ __forceinline__ int find_packed_cache_slot(
   return -1;
 }
 
+// Reservation only needs to know whether a full bucket contains the key.
+// Read its two aligned 512-byte halves in physical order. The scalar insert
+// handles the lock and score update if any tag matches the complete key.
+template <typename Bucket>
+__device__ __forceinline__ bool full_cache_bucket_contains(
+    Bucket bucket, typename Bucket::KeyType key, uint64_t hash) {
+  const int lane = threadIdx.x % 32;
+  const auto *tags = reinterpret_cast<const uint4 *>(bucket.digests(0));
+  const uint32_t target = Bucket::digest_to_vector(Bucket::hashcode_to_digest(hash));
+  const auto first = tags[lane], second = tags[lane + 32];
+  const uint32_t low = pack_probe_candidates<Bucket, true>(first, target, 0);
+  const uint32_t high = pack_probe_candidates<Bucket, true>(second, target, 0);
+  uint64_t flags = (uint64_t(high) << 32) | low;
+  bool found = false;
+  while (flags) {
+    const int bit = __ffsll(flags) - 1;
+    const int slot = lane * 16 + (bit / 32) * 512 + (bit % 32) / 8 * 4 + bit % 4;
+    auto *candidate = reinterpret_cast<typename Bucket::AtomicKey *>(bucket.keys(slot));
+    if (candidate->load(cuda::memory_order_relaxed) == key) {
+      found = true;
+      break;
+    }
+    flags &= flags - 1;
+  }
+  return __any_sync(0xffffffff, found);
+}
+
 template <int Width, typename Bucket>
 __device__ __forceinline__ int find_packed_slot(
     Bucket main, typename Bucket::KeyType key, uint64_t hash,
@@ -932,7 +959,7 @@ __device__ __forceinline__ void insert_and_evict_body(
         cuda::atomic_ref<int, cuda::thread_scope_device> size(bucket_sizes[bucket_id]);
         if (bucket.capacity() == 1024 && (reinterpret_cast<uintptr_t>(bucket.digests(0)) & 15) == 0 &&
             size.load(cuda::memory_order_relaxed) == 1024) {
-          exhausted = find_packed_cache_slot<1024, ProbingGroupSize, true>(bucket, key, hashcode) < 0;
+          exhausted = !full_cache_bucket_contains(bucket, key, hashcode);
         } else {
           exhausted = cache_warp_find<false, true, ProbingGroupSize>(bucket, key, hashcode) == -1;
         }
