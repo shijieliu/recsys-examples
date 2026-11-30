@@ -361,6 +361,8 @@ def test_deferred_cache_exchange(width, reserve, has_victims):
     (128, 0, 32768, 0, 0, False), (128, 1, 33792, 1, 0, False), (384, 1, 132096, 0, 0, False),
     (128, 0, 65536, 1, 1, False), (128, 0, 65536, 65536, 0, False),
     (128, 0, 65536, 65536, 0, True),
+    (384, 0, 68608, 0, 0, False), (384, 1, 68608, 1, 1, False),
+    (384, 0, 68608, 68608, 0, True), (384, 1, 68608, 49152, 0, False),
 ])
 def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_word, n, empty, missing, bounded):
     bucket = 1024

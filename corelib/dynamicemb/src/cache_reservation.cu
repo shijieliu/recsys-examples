@@ -191,25 +191,29 @@ __device__ bool rank_short_lru(ScoreType (&scores)[kSlotsPerThread],
   return true;
 }
 
-// Read four 512-byte rows per warp before writing the vectors to staging.
-template <bool Placement>
+// Each warp reads four independent 512-byte stripes. For a full Adam row
+// adjacent stripes belong to the weight and both optimizer moment vectors.
+template <bool Placement, int Stripes>
 __device__ void read_cache_prefix(CacheReadPrefix prefix, int64_t live) {
   constexpr int warps = kThreads / 32, rows_per_warp = 4;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const int64_t total = prefix.rows < live ? prefix.rows : live;
+  const int64_t total = prefix.live_rows(live);
   // A longer placement has more time to overlap host reads. Let it take
   // three quarters of the prefix when the live input exceeds two prefixes.
-  const int64_t ranked = live > 2 * prefix.rows ? total / 4 : total / 2;
+  const int64_t ranked = Stripes == 3 ? total * 2 / 3 :
+      (live > 2 * prefix.rows ? total / 4 : total / 2);
   const int64_t start = Placement ? ranked : 0;
   const int64_t rows = Placement ? total - ranked : ranked;
   for (int64_t first = int64_t(blockIdx.x) * warps * rows_per_warp + warp;
-       first < rows; first += int64_t(prefix.blocks) * warps * rows_per_warp) {
+       first < rows * Stripes; first += int64_t(prefix.blocks) * warps * rows_per_warp) {
     CacheTransfer transfers[rows_per_warp];
 #pragma unroll
     for (int j = 0; j < rows_per_warp; ++j) {
-      const int64_t row = first + j * warps;
-      transfers[j].src = row < rows ? reinterpret_cast<const uint4 *>(prefix.sources[start + row]) : nullptr;
-      transfers[j].dst = row < rows ? prefix.staged + (start + row) * 32 : nullptr;
+      const int64_t stripe = first + j * warps;
+      const int64_t row = stripe / Stripes;
+      const uint4 *source = row < rows ? reinterpret_cast<const uint4 *>(prefix.sources[start + row]) : nullptr;
+      transfers[j].src = source ? source + (stripe % Stripes) * 32 : nullptr;
+      transfers[j].dst = row < rows ? prefix.staged + (start * Stripes + stripe) * 32 : nullptr;
     }
     copy_cache_transfers<32>(transfers, lane);
   }
@@ -223,8 +227,10 @@ __global__ void place_cache_with_reads(CacheReadPrefix prefix,
                                       const int64_t *backing_count, Args... args) {
   const int64_t live = counted_limit(count, bound);
   if (blockIdx.x < prefix.blocks) {
-    if (live >= kMinOrderedVictims && !*backing_count)
-      read_cache_prefix<true>(prefix, live);
+    if (live >= kMinOrderedVictims && !*backing_count) {
+      if (prefix.wide) read_cache_prefix<true, 3>(prefix, live);
+      else read_cache_prefix<true, 1>(prefix, live);
+    }
     return;
   }
   insert_and_evict_body<Table, Traits, RankedCacheLru>(args..., prefix.blocks);
@@ -240,7 +246,10 @@ __global__ void rank_cache_victims(Table table, const int32_t *pins,
   if constexpr (ReadPrefix) {
     if (bid < prefix.blocks) {
       // Preparation has already initialized and staged mixed batches.
-      if (n >= kMinOrderedVictims && !*backing_count) read_cache_prefix<false>(prefix, n);
+      if (n >= kMinOrderedVictims && !*backing_count) {
+        if (prefix.wide) read_cache_prefix<false, 3>(prefix, n);
+        else read_cache_prefix<false, 1>(prefix, n);
+      }
       return;
     }
     bid -= prefix.blocks;

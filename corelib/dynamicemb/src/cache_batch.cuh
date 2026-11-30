@@ -71,7 +71,7 @@ BackingValueAddresses lookup_backing_values(
     const CacheOptionalTensor &needed = {}, const CacheOptionalTensor &source_ptrs = {},
     const CacheOptionalTensor &source_slots = {});
 
-// A bounded group of 512-byte backing hits can be read while independent
+// A bounded group of backing hits can be read while independent
 // blocks rank cache victims. The remaining hits move after placement.
 constexpr int64_t kMinOrderedVictims = 32768;
 struct CacheReadPrefix {
@@ -79,6 +79,15 @@ struct CacheReadPrefix {
   uint4 *staged;
   int64_t rows;
   int blocks;
+  bool wide;
+
+  // Share this test with the post-report consumer so a device-skipped prefix
+  // never advances the remaining input range. Leave large Adam worklists in
+  // their original page order during the subsequent duplex exchange.
+  __host__ __device__ int64_t live_rows(int64_t live) const {
+    if (live < kMinOrderedVictims || (wide && live > 98304)) return 0;
+    return rows < live ? rows : live;
+  }
 };
 
 std::optional<EvictionResult> try_ranked_cache_reservation(

@@ -355,7 +355,7 @@ void transfer_backing_rows(const Tensor &incoming, Tensor &values, int64_t n,
   const auto launch = [&](auto row_vectors) {
     constexpr int width = decltype(row_vectors)::value;
     constexpr int tile_rows = cache_rows_per_tile<width>;
-    const int64_t tiles = (n + tile_rows - 1) / tile_rows;
+    const int64_t tiles = (std::max(n, victims) + tile_rows - 1) / tile_rows;
     exchange_backing_rows<width><<<dirty_sources ? 2 * tiles : tiles, kThreads, 0, stream>>>(
         incoming.data_ptr<int64_t>(), static_cast<uint4 *>(values.data_ptr()), n,
         dirty_sources, dirty_targets, victims, new_count);
@@ -693,11 +693,12 @@ ExchangeResult exchange_cache_storage(
   auto stream = at::cuda::getCurrentCUDAStream(values.device().index());
   const int64_t width_bytes = values.size(1) * values.element_size();
   CacheReadPrefix prefix_read{};
-  if (deferred_sources && backing_on_host && !retain && width_bytes == 512 &&
+  if (deferred_sources && backing_on_host && !retain && (width_bytes == 512 || width_bytes == 1536) &&
       n >= kMinOrderedVictims) {
     prefix_read = {deferred_sources->data_ptr<int64_t>(), static_cast<uint4 *>(values.data_ptr()),
                    std::min<int64_t>(n, (24 << 20) / width_bytes),
-                   std::max(1, at::cuda::getCurrentDeviceProperties()->multiProcessorCount / 16)};
+                   std::max(1, at::cuda::getCurrentDeviceProperties()->multiProcessorCount / (width_bytes == 1536 ? 8 : 16)),
+                   width_bytes == 1536};
   }
   try {
     auto ranked = !deterministic && std::get<1>(cache_score) == ScorePolicyType::GlobalTimer
@@ -734,8 +735,7 @@ ExchangeResult exchange_cache_storage(
                         refused == 0 && evicted > 0 && (!short_rows || order_duplex);
     // Ranking stages an initial group of backing hits. Preparation already
     // staged every row of a mixed batch, and unranked reservations stage none.
-    const int64_t prefix = ranked && counts[3] == 0 && attempted >= kMinOrderedVictims
-                               ? std::min(prefix_read.rows, attempted) : 0;
+    const int64_t prefix = ranked && counts[3] == 0 ? prefix_read.live_rows(attempted) : 0;
     const int64_t remaining = attempted - prefix;
     if (deferred_sources && !duplex && remaining && (!ranked || backing_bound == 0)) {
       // A fallback with no new backing rows may have prefetched some inputs.
@@ -842,7 +842,9 @@ ExchangeResult exchange_cache_storage(
       } else if (duplex) {
         // Unique miss keys and eviction victims identify disjoint backing
         // rows. With no backing insert, every source address is still valid.
-        transfer_backing_rows(*deferred_sources, values, attempted,
+        auto incoming = prefix ? deferred_sources->narrow(0, prefix, remaining) : *deferred_sources;
+        auto staged = prefix ? values.narrow(0, prefix, remaining) : values;
+        transfer_backing_rows(incoming, staged, remaining,
                               addresses.sources->data_ptr<int64_t>(),
                               addresses.backing.data_ptr<int64_t>(), victims, nullptr, stream);
       } else if (!spill && !addresses.layout_tags && values.size(1) * values.element_size() == 256) {
