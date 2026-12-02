@@ -98,6 +98,8 @@ from dynamicemb_extensions import (
     lookup_embedding_rows,
     gather_mapped_training_rows,
     store_mapped_training_rows,
+    _scatter_hybrid_host_rows,
+    _supports_hybrid_host_writes,
 )
 from dynamicemb_extensions import load_from_flat_table_contiguous as _load_contiguous
 from dynamicemb_extensions import load_from_flat_table_emb as _load_emb
@@ -4144,6 +4146,86 @@ class HybridStorage(Storage):
             values,
         )
 
+    def _try_host_write(
+        self,
+        rows: Tensor,
+        table_ids: Tensor,
+        values: Tensor,
+        num_valid: Tensor,
+        input_rows: Tensor,
+    ) -> bool:
+        # At D128, sparse GPU stores underuse the host link. The DMA engine
+        # copies a compact prefix while CUDA scatters the remaining rows.
+        host = self._host
+        if (
+            not _supports_hybrid_host_writes
+            or values.dtype != torch.float32
+            or values.ndim != 2
+            or values.shape[1] != 128
+            or not values.is_contiguous()
+            or host.emb_dim != 128
+            or not host.uniform_value_shape
+            or host.value_dim != 128
+            or not _MIN_ORDERED_HOST_WRITES <= rows.numel() < 2**31
+        ):
+            return False
+        with torch.cuda.device(values.device):
+            if torch.cuda.is_current_stream_capturing() or torch.cuda.get_sync_debug_mode():
+                return False
+
+        count = min(max(int(num_valid.item()), 0), rows.numel())
+        # At most 64 MiB of pinned values and 2 MiB of table/row pairs.
+        cpu_rows = min(count // 4, 131072)
+        if cpu_rows < 4096:
+            return False
+        capacity = 1 << (cpu_rows - 1).bit_length()
+        try:
+            pinned_values = torch.empty(
+                (capacity, 128), device="cpu", dtype=torch.float32, pin_memory=True
+            )[:cpu_rows]
+            pinned_locations = torch.empty(
+                (capacity, 2), device="cpu", dtype=torch.int64, pin_memory=True
+            )[:cpu_rows]
+        except torch.OutOfMemoryError:
+            return False
+        caller = torch.cuda.current_stream(values.device)
+        copy_stream = torch.cuda.Stream(device=values.device)
+        copy_stream.wait_stream(caller)
+        tables = [table.tensor() for table in host.tables]
+        try:
+            with torch.cuda.stream(copy_stream):
+                row = rows[:cpu_rows]
+                tid = table_ids[:cpu_rows]
+                src = input_rows[:cpu_rows]
+                valid = (
+                    (row >= 0) & (tid >= 0) & (tid < len(tables))
+                    & (src >= 0) & (src < values.shape[0])
+                )
+                # Keep nearby host pages together. CPU destinations are
+                # decoded from checked (table, row) pairs after the DMA.
+                address = host.table_ptrs_dev[tid.clamp(0, len(tables) - 1)] + row * 512
+                order = torch.argsort(address >> 16)
+                locations = torch.stack((tid[order], row.masked_fill(~valid, -1)[order]), dim=1)
+                pinned_locations.copy_(locations, non_blocking=True)
+                source = src[order].clamp(0, values.shape[0] - 1)
+                pinned_values.copy_(values[source], non_blocking=True)
+            store_mapped_training_rows(
+                host.table_ptrs_dev, rows[cpu_rows:count], table_ids[cpu_rows:count],
+                values, None, count - cpu_rows, input_rows[cpu_rows:count],
+            )
+        finally:
+            # The CPU may now read staging. This also keeps the source tensors
+            # alive through their last cross-stream use on an exception.
+            copy_stream.synchronize()
+        if not _scatter_hybrid_host_rows(tables, pinned_locations, pinned_values):
+            # A registration that lacks an aligned CPU mapping remains usable
+            # through CUDA. Complete the prefix on the caller's stream.
+            store_mapped_training_rows(
+                host.table_ptrs_dev, rows[:cpu_rows], table_ids[:cpu_rows], values,
+                None, cpu_rows, input_rows[:cpu_rows],
+            )
+        return True
+
     # -- Insert: HBM first, evictions to host --
 
     def insert(
@@ -4212,6 +4294,15 @@ class HybridStorage(Storage):
                 missing_scores,
                 host_num_valid=host_num_valid,
             )
+            if (
+                ordered_writeback
+                and host_num_valid is None
+                and input_rows is None
+                and self._try_host_write(
+                    rows_host, missing_table_ids, unique_values, num_missing, missing_pos
+                )
+            ):
+                return
             store_to_flat(
                 self._host,
                 rows_host,

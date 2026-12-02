@@ -61,7 +61,7 @@ def test_mapped_rows_bounds_and_unaligned_storage(width, offset, capacity, host,
 
 
 def make_model(dims, optimizer, placement="host"):
-    hbm_bytes = {"hbm": 1 << 23, "cache": 1 << 16}.get(placement, 0)
+    hbm_bytes = {"hbm": 1 << 23, "cache": 1 << 16, "hybrid": 1 << 19}.get(placement, 0)
     options = [
         DynamicEmbTableOptions(
             dim=d,
@@ -283,3 +283,49 @@ def test_finalized_mapped_store(width, offset, cap, live, bound):
         )
     side.synchronize()
     assert torch.equal(table, expected)
+
+
+@pytest.mark.skipif(not kv._supports_hybrid_host_writes, reason="requires AVX-512F")
+def test_hybrid_sgd_cpu_write_visible_to_other_stream_and_retained_graph(monkeypatch):
+    old = make_model([128, 128], EmbOptimType.SGD, "hybrid")
+    new = make_model([128, 128], EmbOptimType.SGD, "hybrid")
+    scatter = kv._scatter_hybrid_host_rows
+    try_write = kv.HybridStorage._try_host_write
+    calls = []
+
+    def choose(storage, *args):
+        return storage is new._storage and try_write(storage, *args)
+
+    def record(*args):
+        success = scatter(*args)
+        calls.append(success)
+        return success
+
+    monkeypatch.setattr(kv.HybridStorage, "_try_host_write", choose)
+    monkeypatch.setattr(kv, "_scatter_hybrid_host_rows", record)
+    keys = torch.arange(12000, device="cuda").repeat(2)
+    table_ids = torch.arange(2, device="cuda").repeat_interleave(12000)
+    value_rows = (keys + 3 * table_ids).float()[:, None].expand(-1, 128).contiguous()
+    for model in (old, new):
+        model._storage.insert(keys, table_ids, value_rows)
+
+    # Different bags and features revisit the same keys. The live count and
+    # the number of host-tier rows are smaller than the backing capacity.
+    gen = torch.Generator(device="cuda").manual_seed(73)
+    ids = torch.randint(12000, (2 * 65536,), device="cuda", generator=gen)
+    offsets = ids.new_tensor([0, 65536, ids.numel()])
+    grad = torch.randint(-2, 3, (ids.numel(), 128), device="cuda", generator=gen).float()
+    other = torch.cuda.Stream()
+    old_out, new_out = old(ids, offsets), new(ids, offsets)
+    assert torch.equal(old_out, new_out)
+    for keep in (True, False):
+        old_out.backward(grad, retain_graph=keep)
+        new_out.backward(grad, retain_graph=keep)
+        other.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(other):
+            ref = old._storage.find(keys, table_ids, CopyMode.VALUE)
+            got = new._storage.find(keys, table_ids, CopyMode.VALUE)
+            assert torch.equal(ref[5], got[5])
+            assert torch.equal(ref[-1][ref[5]], got[-1][got[5]])
+        torch.cuda.current_stream().wait_stream(other)
+    assert calls == [True, True]
