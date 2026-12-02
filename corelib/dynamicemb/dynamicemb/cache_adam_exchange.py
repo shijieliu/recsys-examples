@@ -17,6 +17,7 @@ class CacheAdamExchange:
         self.transfer = None
         self.lock = RLock()
         self.enabled = True
+        self.failed = False
         self.thread = None
         self.pending = None
         self.owners = None
@@ -24,17 +25,21 @@ class CacheAdamExchange:
     def launch(self, descriptor, cache, storage):
         # The snapshot and placement are complete on the forward stream. Reading
         # the snapshot and reducing its gradients do not depend on the new moments.
-        if self.transfer is None:
-            self.transfer = torch.cuda.Stream(device=self.stream.device)
-        self.transfer.wait_stream(self.stream)
-        with torch.cuda.stream(self.transfer):
-            try:
+        try:
+            if self.transfer is None:
+                self.transfer = torch.cuda.Stream(device=self.stream.device)
+            self.transfer.wait_stream(self.stream)
+            with torch.cuda.stream(self.transfer):
                 _finish_cache_adam_exchange(descriptor)
                 event = self.transfer.record_event()
-            except Exception:
-                cache._placement_failed = True
+        except Exception:
+            # Reservation has already published the new slot ownership. A
+            # partial promotion cannot safely be retried or flushed.
+            self.failed = True
+            cache._placement_failed = True
+            if self.transfer is not None:
                 self.transfer.synchronize()
-                raise
+            raise
         # Keep the physical buffers alive even after the consumer stream waits.
         # Native record_stream handles the descriptor's temporary tensors.
         self.pending = event
@@ -45,8 +50,13 @@ class CacheAdamExchange:
             self.stream.wait_event(self.pending)
             self.pending = None
 
+    def check(self):
+        if self.failed:
+            raise RuntimeError("Cache Adam promotion failed; restore a fresh module from its checkpoint.")
+
     def disable(self):
         with self.lock:
+            self.check()
             if self.enabled:
                 self.join()
                 stream = torch.cuda.current_stream(self.stream.device)
@@ -60,6 +70,7 @@ class CacheAdamExchange:
     @contextmanager
     def access(self, backward=False):
         with self.lock:
+            self.check()
             if self.enabled:
                 if (torch.cuda.current_stream(self.stream.device) != self.stream
                         or torch.cuda.is_current_stream_capturing()):
