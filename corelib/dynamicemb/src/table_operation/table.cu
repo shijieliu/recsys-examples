@@ -194,6 +194,7 @@ void release_claimed_hbm_hits(at::Tensor saved, at::Tensor live,
 
 // The status transfer precedes the wide row gather on the caller's stream.
 // A hit-only caller can set up autograd while the output copy is running.
+template <int Lanes>
 __global__ void gather_claimed_rows(const int64_t *warp_bases,
                                    const uint64_t *saved, const int64_t *ranges,
                                    int tables, int64_t range_stride, EvalTier tier,
@@ -201,10 +202,10 @@ __global__ void gather_claimed_rows(const int64_t *warp_bases,
   if (*missing)
     return;
   const int64_t i =
-      (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / kEvalLanes;
+      (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / Lanes;
   if (i >= missing[1])
     return;
-  const int lane = threadIdx.x % kEvalLanes;
+  const int lane = threadIdx.x % Lanes;
   int64_t base = warp_bases[i / 32];
   if (!base) {
     const int tid = binary_search_upper_bound(ranges, tables + 1, i, range_stride);
@@ -215,11 +216,11 @@ __global__ void gather_claimed_rows(const int64_t *warp_bases,
   auto *dst = out + i * 512;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if (!(reinterpret_cast<uintptr_t>(src) & 15)) {
-    copy_streamed_eval_512(src, dst, lane);
+    copy_streamed_eval_512<Lanes>(src, dst, lane);
     return;
   }
 #endif
-  copy_cache_region(src, dst, 512, lane, kEvalLanes);
+  copy_cache_region(src, dst, 512, lane, Lanes);
 }
 
 // Bitmap initialization is already ordered before the first slot claim.
@@ -339,7 +340,7 @@ auto claim_hbm_sequence(HbmClaimPlan &plan, at::Tensor keys, at::Tensor ranges,
   // Both status words have a single GPU writer. The caller reads them only
   // after the probe's completion event; the gate serializes plan reuse.
   lookup_hbm_embedding_rows_kernel<true, true, true>
-      <<<(n + 255) / 256, 256, 0, stream>>>(
+      <<<(n + 127) / 128, 128, 0, stream>>>(
           plan.tier, reinterpret_cast<const uint64_t *>(keys.data_ptr()),
           ranges.data_ptr<int64_t>(), nullptr, n, 4, nullptr, nullptr, nullptr,
           0, plan.tables, ranges.stride(0) * range_step,
@@ -355,7 +356,9 @@ auto claim_hbm_sequence(HbmClaimPlan &plan, at::Tensor keys, at::Tensor ranges,
                                    2 * sizeof(int), cudaMemcpyDeviceToHost,
                                    stream));
   plan.ready.record(stream);
-  gather_claimed_rows<<<(n + 31) / 32, 256, 0, stream>>>(
+  constexpr int gather_threads = 128, lanes = 16;
+  constexpr int rows_per_block = gather_threads / lanes;
+  gather_claimed_rows<lanes><<<(n + rows_per_block - 1) / rows_per_block, gather_threads, 0, stream>>>(
       warp_bases.data_ptr<int64_t>(), reinterpret_cast<const uint64_t *>(saved.data_ptr()),
       ranges.data_ptr<int64_t>(), plan.tables, ranges.stride(0) * range_step,
       plan.tier, reinterpret_cast<uint8_t *>(output.data_ptr()), missing);

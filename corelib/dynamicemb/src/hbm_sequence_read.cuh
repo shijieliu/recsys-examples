@@ -29,16 +29,17 @@ using OverflowMap = std::tuple<at::Tensor, int64_t, at::Tensor>;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 // The aligned D128 result is written once. Give these stores lower L2
 // retention priority than the table rows reused by subsequent lookups.
+template <int Lanes = kEvalLanes>
 __device__ __forceinline__ void copy_streamed_eval_512(const uint8_t *src,
                                                        uint8_t *dst, int lane) {
   const auto *from = reinterpret_cast<const uint4 *>(src) + lane;
   auto *to = reinterpret_cast<uint4 *>(dst) + lane;
-  constexpr int vectors_per_lane = 512 / (kEvalLanes * sizeof(uint4));
-  static_assert(512 % (kEvalLanes * sizeof(uint4)) == 0);
+  constexpr int vectors_per_lane = 512 / (Lanes * sizeof(uint4));
+  static_assert(512 % (Lanes * sizeof(uint4)) == 0);
   uint4 vectors[vectors_per_lane];
 #pragma unroll
   for (int i = 0; i < vectors_per_lane; ++i)
-    vectors[i] = from[i * kEvalLanes];
+    vectors[i] = from[i * Lanes];
   uint64_t hint;
   asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(hint));
 #pragma unroll
@@ -46,7 +47,7 @@ __device__ __forceinline__ void copy_streamed_eval_512(const uint8_t *src,
     const auto v = vectors[i];
     asm volatile(
         "st.global.L2::cache_hint.v4.b32 [%0], {%1,%2,%3,%4}, %5;" ::"l"(
-            to + i * kEvalLanes),
+            to + i * Lanes),
         "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(hint)
         : "memory");
   }
