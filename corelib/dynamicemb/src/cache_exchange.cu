@@ -499,18 +499,18 @@ __device__ __forceinline__ void copy_exchange_rows(const uint4 *(&src)[4], uint4
 // Retain the region-first sort. Within each contiguous window, readers and
 // writers each get a stable list of ordinals and independent warps so a
 // delayed mapped load cannot stall the warp issuing ready dirty writes.
-template <int RowVectors, bool MomentsOnly = false>
+template <int RowVectors, bool MomentsOnly = false, int Window = kThreads>
 __device__ __forceinline__ void exchange_window_rows(const int64_t *incoming, const int64_t *order, uint4 *staged,
                                      int64_t n, const int64_t *dirty_sources,
                                      const int64_t *dirty_targets, int64_t victims, int exchange_blocks) {
-  constexpr int warps = kThreads / 32, rows_per_warp = 4;
-  __shared__ uint64_t ordinals[kThreads];
+  constexpr int warps = Window / 32, rows_per_warp = 4;
+  __shared__ uint64_t ordinals[Window];
   __shared__ int reader_counts[warps];
   const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
   const int64_t size = n + victims;
-  for (int64_t start = int64_t(blockIdx.x) * kThreads; start < size;
-       start += int64_t(exchange_blocks) * kThreads) {
-    const int count = static_cast<int>(size - start < kThreads ? size - start : kThreads);
+  for (int64_t start = int64_t(blockIdx.x) * Window; start < size;
+       start += int64_t(exchange_blocks) * Window) {
+    const int count = static_cast<int>(size - start < Window ? size - start : Window);
     const uint64_t encoded = threadIdx.x < count ? uint64_t(order[start + threadIdx.x]) : 0;
     const bool read = threadIdx.x < count && !((encoded >> kOrdinalBits) & 1);
     const unsigned peers = __ballot_sync(0xffffffffu, read);
@@ -568,7 +568,7 @@ __device__ __forceinline__ void exchange_window_rows(const int64_t *incoming, co
 
 // Nearby reads and dirty writes travel in the same worklist. A warp holds
 // four rows in flight and each lane copies one vector per 512-byte stripe.
-template <int RowVectors, bool GatherHits, bool SplitDirections>
+template <int RowVectors, bool GatherHits, bool SplitDirections, int Window = kThreads>
 __global__ void exchange_ordered_rows(
     const int64_t *incoming, const int64_t *order, uint4 *staged, int64_t n,
     const int64_t *dirty_sources, const int64_t *dirty_targets, int64_t victims,
@@ -580,7 +580,7 @@ __global__ void exchange_ordered_rows(
     }
   }
   if constexpr (SplitDirections) {
-    exchange_window_rows<RowVectors>(incoming, order, staged, n, dirty_sources,
+    exchange_window_rows<RowVectors, false, Window>(incoming, order, staged, n, dirty_sources,
                                      dirty_targets, victims, exchange_blocks);
     return;
   }
@@ -1024,15 +1024,17 @@ ExchangeResult exchange_cache_storage(
           constexpr int width = decltype(vectors)::value;
           // Limit the number of sparse host regions in flight. Three-stripe
           // Adam rows benefit from twice as many blocks as single-stripe SGD rows.
-          const int grid = std::max(1, sms / (width == 32 ? 4 : 2));
           const auto launch = [&](auto gather) {
             constexpr bool enabled = decltype(gather)::value;
-            // Preserve the host worklist's original grid and stride. Additional
-            // CTAs read only cache slots which prepare has already pinned.
-            const int blocks = enabled ? grid + 2 * sms : grid;
             const auto exchange = [&](auto split) {
               constexpr bool independent = decltype(split)::value;
-              exchange_ordered_rows<width, enabled, independent><<<blocks, kThreads, 0, stream>>>(
+              // Short rows need more host regions per window to keep the
+              // reader and writer warps busy while limiting PCIe concurrency.
+              constexpr bool wide_window = width == 32 && independent;
+              constexpr int threads = wide_window ? 512 : kThreads;
+              const int grid = std::max(1, sms / (wide_window ? 11 : (width == 32 ? 4 : 2)));
+              const int blocks = enabled ? grid + 2 * sms : grid;
+              exchange_ordered_rows<width, enabled, independent, threads><<<blocks, threads, 0, stream>>>(
                   incoming.data_ptr<int64_t>(), order.data_ptr<int64_t>(),
                   static_cast<uint4 *>(values.data_ptr()) + prefix * width, remaining,
                   sources.data_ptr<int64_t>(), targets.data_ptr<int64_t>(), victims, grid, seq);
