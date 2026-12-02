@@ -60,13 +60,13 @@ def test_mapped_rows_bounds_and_unaligned_storage(width, offset, capacity, host,
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
-def make_model(dims, optimizer, placement="host"):
+def make_model(dims, optimizer, placement="host", dtype=torch.float32):
     hbm_bytes = {"hbm": 1 << 23, "cache": 1 << 16, "hybrid": 1 << 19}.get(placement, 0)
     options = [
         DynamicEmbTableOptions(
             dim=d,
             index_type=torch.int64,
-            embedding_dtype=torch.float32,
+            embedding_dtype=dtype,
             device_id=torch.cuda.current_device(),
             max_capacity=16384,
             bucket_capacity=128,
@@ -329,3 +329,28 @@ def test_hybrid_sgd_cpu_write_visible_to_other_stream_and_retained_graph(monkeyp
             assert torch.equal(ref[-1][ref[5]], got[-1][got[5]])
         torch.cuda.current_stream().wait_stream(other)
     assert calls == [True, True]
+
+
+def test_hybrid_sgd_refresh_casts_f32_values_for_f16_tables(monkeypatch):
+    model = make_model([128, 128], EmbOptimType.SGD, "hybrid", torch.float16)
+    hit = []
+    try_write = kv.HybridStorage._try_host_write
+
+    def record(*args):
+        used_cpu_path = try_write(*args)
+        hit.append(used_cpu_path)
+        return used_cpu_path
+
+    monkeypatch.setattr(kv.HybridStorage, "_try_host_write", record)
+    keys = torch.arange(12000, device="cuda").repeat(2)
+    tids = torch.arange(2, device="cuda").repeat_interleave(12000)
+    rows = (keys + tids).float()[:, None].expand(-1, 128).contiguous()
+    model._storage.insert(keys, tids, rows)
+    # Lower the size threshold so the capacity satisfies the dispatch predicate.
+    monkeypatch.setattr(kv, "_MIN_ORDERED_HOST_WRITES", keys.numel())
+    values = rows * 0.1234
+    model._storage.insert(keys, tids, values, preserve_existing=True, ordered_writeback=True)
+    found = model._storage.find(keys, tids, CopyMode.VALUE)
+    assert hit == [False]
+    assert found[5].all()
+    assert torch.equal(found[-1].half(), values.half())

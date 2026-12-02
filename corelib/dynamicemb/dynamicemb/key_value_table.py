@@ -4159,10 +4159,18 @@ class HybridStorage(Storage):
         host = self._host
         if (
             not _supports_hybrid_host_writes
+            or host.emb_dtype != torch.float32
             or values.dtype != torch.float32
             or values.ndim != 2
             or values.shape[1] != 128
+            or not 0 < values.shape[0] < 2**31
             or not values.is_contiguous()
+            or rows.dtype != torch.int64
+            or table_ids.dtype != torch.int64
+            or input_rows.dtype != torch.int64
+            or not rows.is_contiguous()
+            or not table_ids.is_contiguous()
+            or not input_rows.is_contiguous()
             or host.emb_dim != 128
             or not host.uniform_value_shape
             or host.value_dim != 128
