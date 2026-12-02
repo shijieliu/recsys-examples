@@ -975,7 +975,7 @@ def try_claim_hbm_sequence(
     """Try the immediate sequence fast path while the current table owns its pins."""
     if not isinstance(table_gate, TableAccessGate):
         return None
-    with table_gate(immediate_same_stream=True):
+    with table_gate(immediate_same_stream=True, device=indices.device.index):
         if storage.can_expand():
             return None
         state = storage._state
@@ -984,17 +984,8 @@ def try_claim_hbm_sequence(
         if (
             state.training
             and state.score_policy.policy == ScorePolicy.GLOBAL_TIMER
-            and table.bucket_capacity_ == 128
-            and table.num_scores_ == 1
-            and not table.enable_overflow_
-            and table.rows_ is not None
-            and pins is not None
-            and 0 < pins.numel() < 2**31 - 1
             and indices.numel() < 2**31 - 1
-            and table.table_storage_.data_ptr() % 16 == 0
         ):
-            # Growth replaces the hash map. Extending only value storage updates
-            # table_ptrs_dev in place; the native view reads its current contents.
             if (
                 hint.plan is None
                 or hint.table is not table
@@ -1003,15 +994,22 @@ def try_claim_hbm_sequence(
                 or hint.rows is not table.rows_
                 or hint.pins is not pins
                 or hint.width != state.value_dim
+                or hint.hash_storage is not table.table_storage_
+                or hint.buckets is not table.table_bucket_offsets_
             ):
+                if (
+                    table.bucket_capacity_ != 128 or table.num_scores_ != 1
+                    or table.enable_overflow_ or table.rows_ is None or pins is None
+                    or not 0 < pins.numel() < 2**31 - 1
+                    or table.table_storage_.data_ptr() % 16 != 0
+                ):
+                    return None
                 hint.plan = HbmClaimPlan(_eval_row_map(state), pins)
                 hint.table, hint.ptrs, hint.rows, hint.pins = (
-                    table,
-                    state.table_ptrs_dev,
-                    table.rows_,
-                    pins,
+                    table, state.table_ptrs_dev, table.rows_, pins
                 )
                 hint.generation, hint.width = state.key_map_generation, state.value_dim
+                hint.hash_storage, hint.buckets = table.table_storage_, table.table_bucket_offsets_
             ranges = offsets if stride else get_table_range(offsets, feature_offsets)
             output, saved, missing, live_count, bitmap, skipped = claim_hbm_sequence(
                 hint.plan, indices, ranges.long(), stride or 1

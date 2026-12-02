@@ -1230,11 +1230,11 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         if indices.dtype != self.index_type:
             indices = indices.to(self.index_type)
 
-        for table_name in self._table_names:
-            if table_name not in self._scores.keys():
-                raise RuntimeError(
-                    f"Must set score for table '{table_name}' whose score_strategy is customized."
-                )
+        if not all(map(self._scores.__contains__, self._table_names)):
+            table_name = next(n for n in self._table_names if n not in self._scores)
+            raise RuntimeError(
+                f"Must set score for table '{table_name}' whose score_strategy is customized."
+            )
 
         feature_batch_size = offsets.numel() - 1
         assert feature_batch_size > 0, "feature_batch_size must be greater than 0"
@@ -1327,6 +1327,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             raise RuntimeError(
                 "BatchedDynamicEmbeddingTables does not support training when some tables are in eval mode."
             )
+        storage_state = self._storage._state if self._storage_layout == StorageLayout.HBM_ONLY else None
         eligible_hbm = (
             self.training
             and not self._prefetch_states
@@ -1336,9 +1337,9 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             and self.output_alloc is None
             and self.pooling_mode == DynamicEmbPoolingMode.NONE
             and self.common_D == 128
-            and self._storage._state.uniform_value_shape
-            and self._storage._state.emb_dim == 128
-            and self.output_dtype == self._storage._state.emb_dtype == torch.float32
+            and storage_state.uniform_value_shape
+            and storage_state.emb_dim == 128
+            and self.output_dtype == storage_state.emb_dtype == torch.float32
             and self._admitter is None
             and scores is None
             and frequency_counters is None
@@ -1347,7 +1348,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             and indices.is_contiguous()
             and self._optimizer_type
             in (EmbOptimType.SGD, EmbOptimType.EXACT_SGD, EmbOptimType.ADAM)
-            and self._storage._state.value_dim in (128, 384)
+            and storage_state.value_dim in (128, 384)
             and torch.is_grad_enabled()
             and self._empty_tensor.requires_grad
             and os.getenv("DEMB_DETERMINISM_MODE") is None
@@ -1366,7 +1367,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                         [self._scores[n] for n in self._table_names]
                     )
                 )
-                storage.collect_table_sizes(non_blocking=True)
+                if storage_state.collect_table_sizes_flag:
+                    storage.collect_table_sizes(non_blocking=True)
                 stride = (
                     batch_size
                     if len(self.table_offsets_in_feature) == self.feature_num + 1

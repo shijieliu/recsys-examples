@@ -145,9 +145,12 @@ class TableAccessGate:
         self._last_immediate_stream = None
 
     @contextlib.contextmanager
-    def __call__(self, immediate_same_stream=False):
+    def __call__(self, immediate_same_stream=False, device=None):
         with self._lock:
-            stream = torch.cuda.current_stream()
+            stream = self._last_immediate_stream
+            if (not immediate_same_stream or stream is None or stream.device.index != device
+                    or torch._C._cuda_getCurrentRawStream(device) != stream.cuda_stream):
+                stream = torch.cuda.current_stream(device)
             # Two immediate non-capturing lookups on the same CUDA stream are
             # ordered already. Every intervening ordinary prefetch or erase
             # clears the hint and retains the normal inter-stream event wait.
