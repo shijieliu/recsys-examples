@@ -376,6 +376,13 @@ def test_deferred_adam_exchange(offset_word, n, empty, missing):
     _check_ordered_duplex(384, offset_word, n, empty, missing, False, True)
 
 
+@pytest.mark.parametrize("offset_word,n,empty,missing", [
+    (0, 196608, 0, 0), (1, 196608, 1, 0), (0, 68608, 0, 0), (1, 196608, 1, 1),
+])
+def test_deferred_sgd_exchange(offset_word, n, empty, missing):
+    _check_ordered_duplex(128, offset_word, n, empty, missing, False, True)
+
+
 def _check_ordered_duplex(width, offset_word, n, empty, missing, bounded, defer_adam):
     bucket = 1024
     cache = get_scored_table([n], bucket_capacity=bucket, enable_overflow=True)
@@ -449,7 +456,10 @@ def _check_ordered_duplex(width, offset_word, n, empty, missing, bounded, defer_
             deferred_sources=deferred, backing_on_host=True, sequence=sequence,
             deferred_adam=completion)
     torch.cuda.current_stream().wait_stream(caller)
-    expect_pending = defer_adam and not missing and live > 98304 and n - empty >= 32768
+    expect_pending = defer_adam and not missing and (
+        (width == 384 and live > 98304 and n - empty >= 32768)
+        or (width == 128 and live - 49152 >= 98304 and n - empty >= 98304)
+    )
     if defer_adam:
         assert len(completion) == int(expect_pending)
     if expect_pending:
@@ -457,7 +467,16 @@ def _check_ordered_duplex(width, offset_word, n, empty, missing, bounded, defer_
         # slot, and leaves the old rows intact until the full transfer commits.
         assert torch.equal(result[4][:2 * live], truth[n:, :128][sequence[0][:2 * live]])
         assert torch.equal(cached[old_slots], dirty)
-        assert torch.equal(backing_rows.to(device)[physical[:n - empty]], truth[:n - empty])
+        prior = backing_rows.to(device)[physical[:n - empty]]
+        if width == 128:
+            # Exactly the bounded tail still awaits writeback. The actual
+            # victim order follows the reservation and may differ from key order.
+            clean = (prior == truth[:n - empty]).all(dim=1)
+            updated = (prior == dirty).all(dim=1)
+            assert int(clean.sum()) == min((n - empty) // 8, 12 * 2048)
+            assert (clean | updated).all()
+        else:
+            assert torch.equal(prior, truth[:n - empty])
         assert torch.all(cache._ref_counter[slots[:live]] == 1)
         from dynamicemb_extensions import _finish_cache_adam_exchange
 
