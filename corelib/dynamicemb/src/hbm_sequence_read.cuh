@@ -1,6 +1,7 @@
 /******************************************************************************
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-All rights reserved. # SPDX-License-Identifier: Apache-2.0
+All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -129,6 +130,24 @@ __device__ __forceinline__ int eval_range_table(const int64_t *ranges,
   return binary_search_upper_bound(ranges, tables + 1, i, stride);
 }
 
+// Per-table divisors for the 128-slot HBM lookup. The multiply-high
+// quotient can underestimate by one, so one subtraction gives the exact
+// remainder, including non-power-of-two and globally sharded capacities.
+struct HbmBucketGeometry {
+  uint64_t begin, count, global_capacity, global_reciprocal, local_reciprocal;
+
+  static __device__ __forceinline__ uint64_t remainder(uint64_t x, uint64_t d,
+                                                       uint64_t reciprocal) {
+    const auto r = x - __umul64hi(x, reciprocal) * d;
+    return r >= d ? r - d : r;
+  }
+
+  __device__ __forceinline__ uint64_t bucket(uint64_t hash) const {
+    const auto g = remainder(hash, global_capacity, global_reciprocal) >> 7;
+    return begin + (g < count ? g : remainder(g, count, local_reciprocal));
+  }
+};
+
 // On a single HBM tier the hash probe is short. Use a different request per
 // lane, then shuffle the 32 addresses into groups for coalesced output writes.
 template <bool Segmented, bool AddressesOnly = false, bool Claim = false>
@@ -139,7 +158,7 @@ __global__ void lookup_hbm_embedding_rows_kernel(
     int64_t range_stride, int64_t *source_addresses = nullptr,
     int *ordinals = nullptr, uint32_t *bits = nullptr, int *pins = nullptr,
     unsigned long long *saved = nullptr, int *any_miss = nullptr,
-    int *host_status = nullptr) {
+    int *host_status = nullptr, const HbmBucketGeometry *geometry = nullptr) {
   const int lane = threadIdx.x & 31;
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t base = i - lane;
@@ -153,8 +172,10 @@ __global__ void lookup_hbm_embedding_rows_kernel(
     if (i < capacity) {
       if (ordinals)
         ordinals[i] = i;
-      if (i >= live)
-        source_addresses[i] = 0;
+      if constexpr (!Claim) {
+        if (i >= live)
+          source_addresses[i] = 0;
+      }
     }
   }
   if constexpr (Claim) {
@@ -171,6 +192,15 @@ __global__ void lookup_hbm_embedding_rows_kernel(
   int64_t table = 0;
   if constexpr (Segmented)
     table = eval_range_table(tids, tables, i, base, lane, range_stride);
+  if constexpr (Claim) {
+    // All but the warps that cross a feature boundary share a value base.
+    // Save one pointer per 32 requests. The gather takes row numbers from
+    // the packed backward state instead of materializing a pointer per key.
+    const int first_table = __shfl_sync(0xffffffffu, int(table), 0);
+    const bool uniform = __all_sync(0xffffffffu, i >= live || table == first_table);
+    if (lane == 0)
+      source_addresses[base / 32] = uniform ? tier.ptrs[first_table] : 0;
+  }
   const uint8_t *src = nullptr;
   int64_t bytes = 0;
   unsigned long long location = ~0ull;
@@ -180,7 +210,15 @@ __global__ void lookup_hbm_embedding_rows_kernel(
     if (Table::BucketType::is_valid(key)) {
       const int64_t hash = Table::hash(key);
       int64_t bucket = 0, begin, cap;
-      tier.table.home_bucket(tier.buckets, tid, hash, &bucket, &begin, &cap);
+      if constexpr (Claim) {
+        tier.table.bucket_capacity_ = 128;
+        const auto g = geometry[tid];
+        begin = g.begin;
+        cap = g.count * 128;
+        if (cap) bucket = g.bucket(hash);
+      } else {
+        tier.table.home_bucket(tier.buckets, tid, hash, &bucket, &begin, &cap);
+      }
       if (cap) {
         auto main = tier.table[bucket];
         const auto width = tier.table.bucket_capacity();
@@ -198,8 +236,10 @@ __global__ void lookup_hbm_embedding_rows_kernel(
           const auto row = tier.rows ? tier.rows[bucket * width + slot]
                                      : (bucket - begin) * width + slot;
           if (row >= 0) {
-            src = tier.address(tid, row, word_bytes);
-            bytes = tier.width(tid, word_bytes);
+            if constexpr (!Claim) {
+              src = tier.address(tid, row, word_bytes);
+              bytes = tier.width(tid, word_bytes);
+            }
             if constexpr (Claim) {
               const unsigned flat = bucket * 128 + slot;
               const unsigned mask = 1u << (flat & 31);
@@ -228,7 +268,7 @@ __global__ void lookup_hbm_embedding_rows_kernel(
     }
     if constexpr (Claim) {
       saved[i] = location;
-      if (!src) {
+      if (location == ~0ull) {
         cuda::atomic_ref<int, cuda::thread_scope_device> flag(*any_miss);
         if (!flag.load(cuda::std::memory_order_relaxed) &&
             !flag.exchange(1, cuda::std::memory_order_relaxed) && host_status)
@@ -244,8 +284,10 @@ __global__ void lookup_hbm_embedding_rows_kernel(
     }
   }
   if constexpr (AddressesOnly) {
-    if (i < live)
-      source_addresses[i] = reinterpret_cast<int64_t>(src);
+    if constexpr (!Claim) {
+      if (i < live)
+        source_addresses[i] = reinterpret_cast<int64_t>(src);
+    }
     return;
   }
   for (int j = lane / kEvalLanes; j < 32; j += 32 / kEvalLanes) {

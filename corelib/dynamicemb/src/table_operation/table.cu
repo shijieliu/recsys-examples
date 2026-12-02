@@ -194,18 +194,24 @@ void release_claimed_hbm_hits(at::Tensor saved, at::Tensor live,
 
 // The status transfer precedes the wide row gather on the caller's stream.
 // A hit-only caller can set up autograd while the output copy is running.
-__global__ void gather_claimed_addresses(const int64_t *addresses, uint8_t *out,
-                                         int64_t capacity, const int *missing) {
+__global__ void gather_claimed_rows(const int64_t *warp_bases,
+                                   const uint64_t *saved, const int64_t *ranges,
+                                   int tables, int64_t range_stride, EvalTier tier,
+                                   uint8_t *out, const int *missing) {
   if (*missing)
     return;
   const int64_t i =
       (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / kEvalLanes;
-  if (i >= capacity)
+  if (i >= missing[1])
     return;
   const int lane = threadIdx.x % kEvalLanes;
-  auto *src = reinterpret_cast<const uint8_t *>(addresses[i]);
-  if (!src)
-    return;
+  int64_t base = warp_bases[i / 32];
+  if (!base) {
+    const int tid = binary_search_upper_bound(ranges, tables + 1, i, range_stride);
+    base = tier.ptrs[tid];
+  }
+  const uint64_t row = uint32_t(saved[i]);
+  const auto *src = reinterpret_cast<const uint8_t *>(base) + row * tier.value_dim * 4;
   auto *dst = out + i * 512;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if (!(reinterpret_cast<uintptr_t>(src) & 15)) {
@@ -222,10 +228,20 @@ __global__ void clear_and_sample_hbm_rows(EvalTier tier, const uint64_t *keys,
                                           const int64_t *ranges, int tables,
                                           int64_t stride, int64_t capacity,
                                           int *bits, int64_t words, int *status,
-                                          int *host_status) {
+                                          int *host_status, HbmBucketGeometry *geometry) {
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < words)
     bits[i] = 0;
+  for (int64_t t = i; t < tables; t += int64_t(gridDim.x) * blockDim.x) {
+    const auto begin = tier.buckets[t];
+    const auto count = tier.buckets[t + 1] - begin;
+    const auto global = tier.table.global_capacities_;
+    const uint64_t capacity =
+        global && global[t] > 0 ? global[t] : count * 128;
+    geometry[t] = {uint64_t(begin), uint64_t(count), capacity,
+                   capacity ? UINT64_MAX / capacity : 0,
+                   count ? UINT64_MAX / uint64_t(count) : 0};
+  }
   if (blockIdx.x != 0)
     return;
   const int64_t live = min(capacity, ranges[tables * stride]);
@@ -273,6 +289,7 @@ struct HbmClaimPlan {
   at::Tensor host;
   at::cuda::CUDAEvent ready{cudaEventDisableTiming};
   int tables;
+  at::Tensor geometry;
   int *mapped_status{nullptr};
   HbmClaimPlan(EvalMap map, at::Tensor counters)
       : tensors(std::move(map)), pins(std::move(counters)),
@@ -282,12 +299,16 @@ struct HbmClaimPlan {
             {2}, at::TensorOptions().dtype(at::kInt).pinned_memory(true))),
         tables(static_cast<int>(std::get<0>(std::get<1>(tensors)).numel())) {
     c10::cuda::CUDAGuard guard(pins.device());
+    geometry = at::empty(
+        {tables, int64_t(sizeof(HbmBucketGeometry) / sizeof(int64_t))},
+        pins.options().dtype(at::kLong));
     cudaPointerAttributes attributes{};
     C10_CUDA_CHECK(cudaPointerGetAttributes(&attributes, host.data_ptr()));
     mapped_status = static_cast<int *>(attributes.devicePointer);
     TORCH_CHECK(tables > 0 && pins.scalar_type() == at::kInt &&
                 pins.is_contiguous() && pins.numel() < INT32_MAX &&
-                tier.table.bucket_capacity_ == 128);
+                tier.table.bucket_capacity_ == 128 && !tier.value_dims &&
+                tier.emb_dim == 128 && (tier.value_dim == 128 || tier.value_dim == 384));
   }
 };
 auto claim_hbm_sequence(HbmClaimPlan &plan, at::Tensor keys, at::Tensor ranges,
@@ -308,11 +329,13 @@ auto claim_hbm_sequence(HbmClaimPlan &plan, at::Tensor keys, at::Tensor ranges,
                               stream>>>(
       plan.tier, reinterpret_cast<const uint64_t *>(keys.data_ptr()),
       ranges.data_ptr<int64_t>(), plan.tables, ranges.stride(0) * range_step, n,
-      scratch.data_ptr<int>(), words, missing, plan.mapped_status);
+      scratch.data_ptr<int>(), words, missing, plan.mapped_status,
+      reinterpret_cast<HbmBucketGeometry *>(plan.geometry.data_ptr()));
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   // Allocate every per-call result before the first kernel that can take a pin.
   auto output = at::empty({n, 128}, keys.options().dtype(at::kFloat));
-  auto saved = at::empty_like(keys), addresses = at::empty_like(keys);
+  auto saved = at::empty_like(keys);
+  auto warp_bases = at::empty({(n + 31) / 32}, keys.options());
   // Both status words have a single GPU writer. The caller reads them only
   // after the probe's completion event; the gate serializes plan reuse.
   lookup_hbm_embedding_rows_kernel<true, true, true>
@@ -320,20 +343,22 @@ auto claim_hbm_sequence(HbmClaimPlan &plan, at::Tensor keys, at::Tensor ranges,
           plan.tier, reinterpret_cast<const uint64_t *>(keys.data_ptr()),
           ranges.data_ptr<int64_t>(), nullptr, n, 4, nullptr, nullptr, nullptr,
           0, plan.tables, ranges.stride(0) * range_step,
-          addresses.data_ptr<int64_t>(), nullptr,
+          warp_bases.data_ptr<int64_t>(), nullptr,
           reinterpret_cast<uint32_t *>(scratch.data_ptr()),
           pins.data_ptr<int>(),
           reinterpret_cast<unsigned long long *>(saved.data_ptr()), missing,
-          plan.mapped_status);
+          plan.mapped_status,
+          reinterpret_cast<const HbmBucketGeometry *>(plan.geometry.data_ptr()));
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   if (!plan.mapped_status)
     C10_CUDA_CHECK(cudaMemcpyAsync(plan.host.data_ptr(), missing,
                                    2 * sizeof(int), cudaMemcpyDeviceToHost,
                                    stream));
   plan.ready.record(stream);
-  gather_claimed_addresses<<<(n + 31) / 32, 256, 0, stream>>>(
-      addresses.data_ptr<int64_t>(),
-      reinterpret_cast<uint8_t *>(output.data_ptr()), n, missing);
+  gather_claimed_rows<<<(n + 31) / 32, 256, 0, stream>>>(
+      warp_bases.data_ptr<int64_t>(), reinterpret_cast<const uint64_t *>(saved.data_ptr()),
+      ranges.data_ptr<int64_t>(), plan.tables, ranges.stride(0) * range_step,
+      plan.tier, reinterpret_cast<uint8_t *>(output.data_ptr()), missing);
   DEMB_CUDA_KERNEL_LAUNCH_CHECK();
   plan.ready.synchronize();
   return std::make_tuple(output, saved, plan.host.data_ptr<int>()[0] != 0,
