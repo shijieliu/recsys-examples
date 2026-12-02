@@ -4869,27 +4869,38 @@ def test_exchange_admission_with_external_hit_and_new_keys():
     "handoff", ["backward", "cache", "storage", "stream", "prefetch", "no_grad", "serialize", "erase"]
 )
 def test_cached_adam_weight_snapshot_before_promotion(handoff):
-    """A dirty replacement still serves the old update and installs both new moments."""
-    count = 150528
+    _compare_cached_promotion(handoff, EmbOptimType.ADAM)
+
+
+@pytest.mark.parametrize("handoff", ["backward", "stream", "prefetch", "no_grad"])
+def test_cached_sgd_weight_snapshot_before_promotion(handoff):
+    _compare_cached_promotion(handoff, EmbOptimType.SGD)
+
+
+def _compare_cached_promotion(handoff, optimizer):
+    """Dirty replacements serve the original weights and preserve all updates."""
+    adam = optimizer == EmbOptimType.ADAM
+    count = 150528 if adam else 196608
     width = 128
-    cache_rows = 180224
+    cache_rows = 180224 if adam else 200704
+    value_width = 384 if adam else 128
     device = torch.device("cuda", torch.cuda.current_device())
     keys = torch.arange(2 * count, device=device)
     tids = torch.zeros_like(keys)
     # Give every key a repeatable weight and both moments nonzero values.
-    init = torch.arange(384, device=device).float().div_(1024)
+    init = torch.arange(value_width, device=device).float().div_(1024)
     values = init[None, :] + (keys % 251).float()[:, None].div_(1024)
     def make():
         option = DynamicEmbTableOptions(
             index_type=torch.int64, embedding_dtype=torch.float32, dim=width,
             init_capacity=4 * count, max_capacity=4 * count,
-            local_hbm_for_values=cache_rows * 384 * 4, bucket_capacity=128,
+            local_hbm_for_values=cache_rows * value_width * 4, bucket_capacity=128,
             caching=True, score_strategy=DynamicEmbScoreStrategy.TIMESTAMP,
             initializer_args=DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL),
         )
         model = BatchedDynamicEmbeddingTablesV2(
             table_options=[option], table_names=["table"], pooling_mode=DynamicEmbPoolingMode.NONE,
-            optimizer=EmbOptimType.ADAM, device=device, output_dtype=torch.float32,
+            optimizer=optimizer, device=device, output_dtype=torch.float32,
         )
         model._storage.insert(keys, tids, values)
         return model
