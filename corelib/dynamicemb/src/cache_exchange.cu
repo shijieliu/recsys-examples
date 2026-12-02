@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "cache_batch.cuh"
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAException.h>
 #include <cub/device/device_radix_sort.cuh>
 #include "cache_row_copy.cuh"
@@ -498,7 +499,7 @@ __device__ __forceinline__ void copy_exchange_rows(const uint4 *(&src)[4], uint4
 // Retain the region-first sort. Within each contiguous window, readers and
 // writers each get a stable list of ordinals and independent warps so a
 // delayed mapped load cannot stall the warp issuing ready dirty writes.
-template <int RowVectors>
+template <int RowVectors, bool MomentsOnly = false>
 __device__ __forceinline__ void exchange_window_rows(const int64_t *incoming, const int64_t *order, uint4 *staged,
                                      int64_t n, const int64_t *dirty_sources,
                                      const int64_t *dirty_targets, int64_t victims, int exchange_blocks) {
@@ -546,9 +547,20 @@ __device__ __forceinline__ void exchange_window_rows(const int64_t *incoming, co
           const int64_t ix = ordinals[i];
           src[j] = reinterpret_cast<const uint4 *>(pull ? incoming[ix] : dirty_sources[ix]);
           dst[j] = pull ? staged + ix * RowVectors : reinterpret_cast<uint4 *>(dirty_targets[ix]);
+          if constexpr (MomentsOnly) {
+            if (pull && src[j]) {
+              src[j] += 32;
+              dst[j] += 32;
+            }
+          }
         }
       }
-      copy_exchange_rows<RowVectors>(src, dst, lane);
+      if constexpr (MomentsOnly) {
+        if (pull) copy_exchange_rows<64>(src, dst, lane);
+        else copy_exchange_rows<96>(src, dst, lane);
+      } else {
+        copy_exchange_rows<RowVectors>(src, dst, lane);
+      }
     }
     __syncthreads();
   }
@@ -597,6 +609,102 @@ __global__ void exchange_ordered_rows(
   }
 }
 
+// At this point the hash map has reserved each destination, but its old value
+// must remain available for dirty writeback. Publish the new slot and its pin
+// independently of copying the physical row.
+__global__ void publish_adam_slots(SlotLayout map, const int64_t *slots,
+    const int64_t *tids, const int64_t *outputs, int64_t n, int64_t *unique_slots,
+    int64_t unique_capacity, int64_t *miss_positions) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const int64_t slot = slots[i], entry = outputs[i];
+  CUDA_KERNEL_ASSERT(slot >= 0 && entry >= 0 && entry < unique_capacity);
+  miss_positions[entry] = i;
+  publish_cache_slot(map, tids[i], slot, entry, unique_slots, unique_capacity);
+}
+
+// Read each nonresident weight exactly once. Independent blocks gather
+// resident occurrences while the mapped reads wait on the host link.
+__global__ void stage_adam_weights(const int64_t *incoming, const int64_t *order,
+    int64_t work, uint4 *staged, int exchange_blocks, CacheSequence sequence) {
+  if (blockIdx.x >= exchange_blocks) {
+    copy_sequence_rows<false, 96>(sequence, blockIdx.x - exchange_blocks,
+                                  gridDim.x - exchange_blocks);
+    return;
+  }
+  constexpr int warps = kThreads / 32, rows_per_warp = 4;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+  for (int64_t start = int64_t(blockIdx.x) * warps * rows_per_warp + warp;
+       start < work; start += int64_t(exchange_blocks) * warps * rows_per_warp) {
+    CacheTransfer transfers[rows_per_warp]{};
+#pragma unroll
+    for (int j = 0; j < rows_per_warp; ++j) {
+      const int64_t i = start + j * warps;
+      if (i >= work) continue;
+      const uint64_t encoded = order[i];
+      if ((encoded >> kOrdinalBits) & 1) continue;
+      const int64_t row = encoded & kOrdinalMask;
+      transfers[j].src = reinterpret_cast<const uint4 *>(incoming[row]);
+      transfers[j].dst = staged + row * 96;
+    }
+    copy_cache_transfers<32>(transfers, lane);
+  }
+}
+
+__global__ void gather_staged_adam_weights(CacheSequence seq, const int64_t *positions,
+                                          const uint4 *staged) {
+  constexpr int lanes = 8;
+  const int64_t i = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / lanes;
+  if (i >= counted_limit(seq.count, seq.capacity)) return;
+  const auto entry = seq.reverse[i];
+  CUDA_KERNEL_ASSERT(entry >= 0 && entry < seq.unique_capacity);
+  if (!seq.misses[entry]) return;
+  const uint4 *src = staged + positions[entry] * 96;
+  uint4 *dst = reinterpret_cast<uint4 *>(seq.out) + i * 32;
+#pragma unroll
+  for (int j = threadIdx.x % lanes; j < 32; j += lanes) dst[j] = src[j];
+}
+
+__global__ void exchange_adam_moments(const int64_t *incoming, const int64_t *order,
+    uint4 *staged, int64_t n, const int64_t *sources, const int64_t *targets, int64_t victims) {
+  exchange_window_rows<96, true>(incoming, order, staged, n, sources, targets,
+                                 victims, gridDim.x);
+}
+
+// The cache owner materializes before exposing either tier to another caller.
+// The descriptor owns each worklist and saved weight. The parent owns the
+// actual value buffers until both the read and dirty write have been submitted.
+struct DeferredAdamExchange {
+  Tensor incoming, order, staged, sources, targets, ptrs, slots, tids;
+  int64_t attempted;
+  bool consumed = false;
+};
+
+void finish_cache_adam_exchange(DeferredAdamExchange &pending) {
+  TORCH_CHECK(!pending.consumed, "cache Adam exchange has already been consumed");
+  pending.consumed = true;
+  const c10::cuda::CUDAGuard guard(pending.staged.device());
+  auto stream = at::cuda::getCurrentCUDAStream(pending.staged.device().index());
+  // Completion may run on the owner's promotion stream. Preserve the
+  // temporary worklists even if Python drops this descriptor immediately.
+  for (const Tensor *tensor : {&pending.incoming, &pending.order, &pending.staged,
+       &pending.sources, &pending.targets, &pending.ptrs, &pending.slots, &pending.tids}) {
+    c10::cuda::CUDACachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
+  }
+  const int grid = std::max(1, at::cuda::getCurrentDeviceProperties()->multiProcessorCount / 2);
+  auto *staged = static_cast<uint4 *>(pending.staged.data_ptr());
+  exchange_adam_moments<<<grid, kThreads, 0, stream>>>(pending.incoming.data_ptr<int64_t>(),
+      pending.order.data_ptr<int64_t>(), staged, pending.attempted,
+      pending.sources.data_ptr<int64_t>(), pending.targets.data_ptr<int64_t>(), pending.targets.numel());
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+  constexpr int tile = cache_rows_per_tile<96>;
+  ValuePointers table{pending.ptrs.data_ptr<int64_t>(), nullptr, nullptr, 128};
+  install_rows_tiled<96><<<(pending.attempted + tile - 1) / tile, kThreads, 0, stream>>>(
+      table, {}, pending.slots.data_ptr<int64_t>(), pending.tids.data_ptr<int64_t>(),
+      staged, nullptr, nullptr, 0, pending.attempted);
+  DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 template <typename F>
 void launch_rows(const Tensor &values, int64_t bound, F &&kernel) {
   if (bound == 0) return;
@@ -618,7 +726,8 @@ ExchangeResult exchange_cache_storage(
     const MutationLayout &mutation_layout, const CacheScoreArg &cache_score,
     const CacheScoreArg &backing_score, const CacheCandidates &candidates,
     const BackingCandidates &new_backing, Tensor values, Tensor slot_indices,
-    bool spill, bool retain, bool deterministic, Opt deferred_sources, bool backing_on_host, Sequence sequence) {
+    bool spill, bool retain, bool deterministic, Opt deferred_sources, bool backing_on_host,
+    Sequence sequence, std::optional<pybind11::list> deferred_adam) {
   const auto &[cache_storage, cache_offsets, cache_cap, pins, overflow, ovf_cap,
                ovf_offsets, cache_words, cache_global] = cache_map;
   const auto &[back_storage, back_offsets, back_cap, rows, back_words, back_global] = backing_map;
@@ -876,6 +985,41 @@ ExchangeResult exchange_cache_storage(
         auto incoming = prefix ? deferred_sources->narrow(0, prefix, remaining) : *deferred_sources;
         auto order = group_exchange_rows(incoming, remaining, targets, stream);
         const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+        // The caller owns the two tiers through the matching backward or
+        // an earlier state access. No backing slot can be replaced in this
+        // exchange, and every live miss has an existing, resolved source.
+        if (deferred_adam && sequence && seq.capacity && !prefix && !short_rows &&
+            !spill && !retain && !cache_inputs && attempted <= values.size(0) &&
+            !addresses.layout_tags && !bv.value_dims) {
+          Opt positions;
+          try {
+            sequence_output = at::empty({seq.capacity, 128}, values.options());
+            positions = at::empty_like(slot_indices);
+          } catch (const c10::OutOfMemoryError &) {
+            sequence_output.reset();
+          }
+          if (sequence_output) {
+            seq.out = sequence_output->data_ptr<float>();
+            auto *staged = static_cast<uint4 *>(values.data_ptr());
+            publish_adam_slots<<<(attempted + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+                cm, slots.data_ptr<int64_t>(), cache_tids, outputs, attempted, unique_slots,
+                slot_indices.numel(), positions->data_ptr<int64_t>());
+            DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+            const int readers = std::max(1, sms / 4);
+            stage_adam_weights<<<readers + 2 * sms, kThreads, 0, stream>>>(
+                incoming.data_ptr<int64_t>(), order.data_ptr<int64_t>(), order.numel(),
+                staged, readers, seq);
+            DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+            constexpr int threads = 256, rows_per_block = threads / 8;
+            gather_staged_adam_weights<<<(seq.capacity + rows_per_block - 1) / rows_per_block,
+                                         threads, 0, stream>>>(
+                seq, positions->data_ptr<int64_t>(), staged);
+            DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+            deferred_adam->append(DeferredAdamExchange{incoming, order, values,
+                sources, targets, std::get<0>(cache_values), slots, c_tids, attempted});
+            return {attempted, evicted, refused, std::move(spills), std::move(sequence_output)};
+          }
+        }
         const auto exchange_rows = [&](auto vectors) {
           constexpr int width = decltype(vectors)::value;
           // Limit the number of sparse host regions in flight. Three-stripe
@@ -1014,11 +1158,14 @@ void bind_cache_exchange(pybind11::module &m) {
   using namespace dyn_emb;
   namespace py = pybind11;
   py::register_exception<CachePlacementError>(m, "CachePlacementError", PyExc_RuntimeError);
+  py::class_<DeferredAdamExchange>(m, "_DeferredCacheAdamExchange");
+  m.def("_finish_cache_adam_exchange", &finish_cache_adam_exchange);
   m.def("exchange_cache_storage", &exchange_cache_storage,
         "Return cache placement counts, storage spills, and an optional completed sequence output.",
         py::arg("cache_map"), py::arg("backing_map"), py::arg("cache_values"),
         py::arg("backing_values"), py::arg("mutation_layout"), py::arg("cache_score"),
         py::arg("backing_score"), py::arg("cache_candidates"), py::arg("new_backing"),
         py::arg("values"), py::arg("slot_indices"), py::arg("spill"), py::arg("retain"),
-        py::arg("deterministic") = false, py::arg("deferred_sources") = py::none(), py::arg("backing_on_host") = false, py::arg("sequence") = py::none());
+        py::arg("deterministic") = false, py::arg("deferred_sources") = py::none(), py::arg("backing_on_host") = false, py::arg("sequence") = py::none(),
+        py::arg("deferred_adam") = py::none());
 }

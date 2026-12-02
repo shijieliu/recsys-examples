@@ -366,6 +366,17 @@ def test_deferred_cache_exchange(width, reserve, has_victims):
     (384, 0, 68608, 68608, 0, True), (384, 1, 68608, 49152, 0, False),
 ])
 def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_word, n, empty, missing, bounded):
+    _check_ordered_duplex(width, offset_word, n, empty, missing, bounded, False)
+
+
+@pytest.mark.parametrize("offset_word,n,empty,missing", [
+    (0, 132096, 0, 0), (1, 132096, 1, 0), (0, 68608, 0, 0), (1, 132096, 1, 1),
+])
+def test_deferred_adam_exchange(offset_word, n, empty, missing):
+    _check_ordered_duplex(384, offset_word, n, empty, missing, False, True)
+
+
+def _check_ordered_duplex(width, offset_word, n, empty, missing, bounded, defer_adam):
     bucket = 1024
     cache = get_scored_table([n], bucket_capacity=bucket, enable_overflow=True)
     backing = get_scored_table([4 * n], bucket_capacity=bucket, use_rows=True)
@@ -423,6 +434,7 @@ def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_w
         staged[2].fill_(-4321)
     # Exercise the public operator on a non-default caller stream. A mixed batch must finish ordinary initialization before
     # any backing row is reassigned.
+    completion = [] if defer_adam else None
     caller = torch.cuda.Stream()
     caller.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(caller):
@@ -434,8 +446,28 @@ def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_w
             cache_map, backing_map, layout(cached), layout(backing_rows), mutation,
             (None, ScorePolicy.GLOBAL_TIMER), const, (staged[0], staged[1], None, pos, count),
             (new[0], new[1], new[3], new_count), staged[2], slots, False, False,
-            deferred_sources=deferred, backing_on_host=True, sequence=sequence)
+            deferred_sources=deferred, backing_on_host=True, sequence=sequence,
+            deferred_adam=completion)
     torch.cuda.current_stream().wait_stream(caller)
+    expect_pending = defer_adam and not missing and live > 98304 and n - empty >= 32768
+    if defer_adam:
+        assert len(completion) == int(expect_pending)
+    if expect_pending:
+        # Forward returns the exact occurrence weights, owns a pin for each new
+        # slot, and leaves the old rows intact until the full transfer commits.
+        assert torch.equal(result[4][:2 * live], truth[n:, :128][sequence[0][:2 * live]])
+        assert torch.equal(cached[old_slots], dirty)
+        assert torch.equal(backing_rows.to(device)[physical[:n - empty]], truth[:n - empty])
+        assert torch.all(cache._ref_counter[slots[:live]] == 1)
+        from dynamicemb_extensions import _finish_cache_adam_exchange
+
+        worker = torch.cuda.Stream()
+        worker.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(worker):
+            _finish_cache_adam_exchange(completion[0])
+        torch.cuda.current_stream().wait_stream(worker)
+        with pytest.raises(RuntimeError, match="already been consumed"):
+            _finish_cache_adam_exchange(completion[0])
     assert int(new[2]) == missing
     if missing:
         truth[-missing:, :128] = 13.25
@@ -444,7 +476,7 @@ def test_ordered_duplex_preserves_staging_and_dirty_destinations(width, offset_w
         assert bool(found.all())
         assert torch.equal(backing_rows.to(device)[row], truth[-missing:])
     assert result[:3] == (live, n - empty, 0)
-    if (width == 128 or live <= 98304) and not missing and n - empty >= 32768:
+    if expect_pending or ((width == 128 or live <= 98304) and not missing and n - empty >= 32768):
         assert result[4] is not None
         assert torch.equal(result[4][:2 * live], truth[n:, :128][sequence[0][:2 * live]])
     else:
