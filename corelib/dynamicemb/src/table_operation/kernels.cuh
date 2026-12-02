@@ -961,11 +961,16 @@ __device__ __forceinline__ void insert_and_evict_body(
         // A full bucket still needs exact key comparisons, but it has no
         // vacant slot. Read 16 tags per lane and skip empty-tag comparisons.
         cuda::atomic_ref<int, cuda::thread_scope_device> size(bucket_sizes[bucket_id]);
+        // Only a full bucket may bypass the scalar probe which finds and
+        // locks the first reachable empty slot. Read occupancy once per warp:
+        // other insertions can fill this bucket while these lanes are active.
+        int occupied = 0;
+        if ((threadIdx.x & 31) == 0)
+          occupied = size.load(cuda::memory_order_relaxed);
+        occupied = __shfl_sync(0xffffffffu, occupied, 0);
         if (bucket.capacity() == 1024 && (reinterpret_cast<uintptr_t>(bucket.digests(0)) & 15) == 0 &&
-            size.load(cuda::memory_order_relaxed) == 1024) {
+            occupied == bucket.capacity()) {
           exhausted = !full_cache_bucket_contains(bucket, key, hashcode);
-        } else {
-          exhausted = cache_warp_find<false, true, ProbingGroupSize>(bucket, key, hashcode) == -1;
         }
       }
       if (threadIdx.x % 32 != 0) continue;
