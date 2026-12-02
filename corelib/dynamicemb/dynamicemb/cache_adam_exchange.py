@@ -118,7 +118,7 @@ def guard_cache_adam_call(method):
 def guard_cache_adam_backward(method):
     @wraps(method)
     def wrapped(ctx, grads):
-        owner = getattr(ctx.cache, "_cache_adam_exchange", None)
+        owner = getattr(getattr(ctx, "cache", None), "_cache_adam_exchange", None)
         if owner is None or not owner.enabled:
             return method(ctx, grads)
         with owner.access(backward=True):
