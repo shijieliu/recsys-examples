@@ -16,6 +16,8 @@ FWD_BWD_TEST_FILES=(
     "test/unit_tests/test_global_bucket_layout.py"
     "test/unit_tests/test_lookup_meta.py"
     "test/unit_tests/test_vmm_tensor.py"
+    "test/unit_tests/test_mixed_dim_view.py"
+    "test/unit_tests/test_mixed_dim_buffers.py"
     "test/unit_tests/optimizer/test_padded_buffer_optimizer.py"
     "test/unit_tests/optimizer/test_ftrl_optimizer.py"
     "test/unit_tests/optimizer/test_fp8_table_storage.py"
@@ -38,7 +40,6 @@ FWD_BWD_TEST_FILES=(
     "test/unit_tests/test_planner_plan_cost.py"
     "test/unit_tests/test_planner_placement.py"
     "test/unit_tests/test_table_row_wise.sh"
-    "test/unit_tests/test_dmp_collection.sh"
     "test/unit_tests/test_two_d_sparse.sh"
 )
 
@@ -62,12 +63,13 @@ HIER_TEST_FILES=(
     "test/unit_tests/test_hier_pipeline.sh"
 )
 
-# Files of fwd_bwd and load_dump that build sharded EmbeddingCollections, which
+# Files of fwd_bwd and load_dump that build sharded embedding collections, which
 # the hier_fwd_bwd and hier_load_dump groups run again on the hierarchical
 # output dist, with their configurations unchanged
 # (test/unit_tests/hier_switch.py), each with the group it comes from. Most of
 # their runs take 8 GPUs on one host: the CI runs these groups on Eos.
 FWD_BWD_HIER_FILES=(
+    "test/unit_tests/test_pooled_embedding.sh"
     "test/unit_tests/test_sequence_embedding.sh"
     "test/unit_tests/test_twin_module.sh"
     "test/unit_tests/erase_async/test_erase_async.sh"

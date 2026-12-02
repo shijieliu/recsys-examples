@@ -79,7 +79,7 @@ bucketize by the same rule -- the supported `dist_type` values are:
 
 **Loading a checkpoint written under another `dist_type`.** A checkpoint records the `dist_type` it was dumped with. Between `roundrobin`, `hash_roundrobin` and `hash_bucket`, in any direction, a load is allowed even when the two differ: these rules all store the global key, so every rank reads every shard file and keeps the keys the table's own rule gives it, and shard 0 warns once per table. The keys then land in buckets the source never grouped them by, so a full bucket evicts: the migration may lose rows, once, where a bucket overflows. This includes `roundrobin` <-> `hash_roundrobin`, which earlier releases refused with a `ValueError`; a mistaken `dist_type` is now only a warning, and the load reads every shard file, which is slower for a large table. `continuous` is the exception: it stores shard-local ids that no other rule can re-partition, so a load across `continuous` raises `ValueError` in either direction. Load it into a table of the same `dist_type`. Dump a table at another shard count into a **new directory**: the files are named by the shard count (`..._world_size_<S>`), so a dump into a directory that still holds the files of an earlier one at another count leaves both sets, and the load refuses the table as corrupted.
 
-The hierarchical dist (`output_dist="hierarchical"`, see [Hierarchical sequence dist](#hierarchical-sequence-dist)) takes `roundrobin`, `hash_roundrobin` and `hash_bucket`; it refuses `continuous` (a `ValueError` under `"hierarchical"`, TorchRec's dists with a warning under `"auto"`). A `hash_bucket` table gives it its owner from the same global bucket: the op reads each feature's whole-table and shard capacities from the table's options, as the input distributor does.
+The hierarchical dist (`output_dist="hierarchical"`, see [Hierarchical dist](#hierarchical-dist)) takes `roundrobin`, `hash_roundrobin` and `hash_bucket`; it refuses `continuous` (a `ValueError` under `"hierarchical"`, TorchRec's dists with a warning under `"auto"`). A `hash_bucket` table gives it its owner from the same global bucket: the op reads each feature's whole-table and shard capacities from the table's options, as the input distributor does.
 
     ```python
     #How to import
@@ -239,6 +239,30 @@ With `use_index_dedup=True`, each rank deduplicates its indices per table before
 With `use_index_dedup=True` and an LFU score strategy or an admission strategy, each rank sends its deduplicated keys together with how often each one occurs (as the KJT weights), so that a table counts every occurrence.
 
 A training call on the hierarchical dist (`output_dist="hierarchical"` or `"auto"`) deduplicates the sharding's keys in the same way whatever `use_index_dedup` is, and its tables count the keys as on TorchRec's dists under the same flag: without it the keys carry the counts for LFU tables alone, and an admission strategy of a table that does not evict by LFU counts each key once per call. Tables that clip gradients need `use_index_dedup=True` there ([docs/hier_output_dist.md](./docs/hier_output_dist.md), sections 6 and 7.4).
+
+## Choosing communication for pooled embeddings
+
+For row-wise `EmbeddingBagCollection` training, the `use_index_dedup` flag on
+`DynamicEmbeddingBagCollectionSharder` selects which rows cross the network. `EmbeddingBagConfig.pooling` selects SUM or MEAN
+independently on each table.
+
+| `use_index_dedup` | Table option | Rows communicated |
+| --- | --- | --- |
+| `False` (default) | Any | The owners pool their contributions and TorchRec reduce-scatters the pooled rows. A configured `output_dist_capacity` produces a warning. |
+| `True` | `output_dist="torchrec"` (default) | The requester deduplicates keys per table. TorchRec exchanges unique rows and the requester pools its original bags. |
+| `True` | `output_dist="hierarchical"` and `output_dist_capacity` | The requester deduplicates keys per table. The hierarchical dist fetches unique rows and pools the original bags. |
+
+```python
+from dynamicemb.shard import (
+    DynamicEmbeddingBagCollectionSharder,
+    DynamicEmbeddingCollectionSharder,
+)
+
+sharder_type = (
+    DynamicEmbeddingBagCollectionSharder if pooled else DynamicEmbeddingCollectionSharder
+)
+sharder = sharder_type(fused_params=fused_params, use_index_dedup=use_index_dedup)
+```
 
 ## DynamicEmbCheckMode
 
@@ -538,10 +562,10 @@ Rules:
   `(NO_EVICTION, PRECISE_CUSTOMIZED)`. Not with `admit_strategy`. It is its own
   strategy, so it cannot be combined with LFU.
 - **Sharding.** Row-wise only (EC and EBC), on TorchRec's dists: the
-  [hierarchical sequence dist](#hierarchical-sequence-dist) carries no score, so
-  in an `EmbeddingCollection` `output_dist="hierarchical"` raises `ValueError`
+  [hierarchical dist](#hierarchical-dist) carries no score, so
+  `output_dist="hierarchical"` raises `ValueError`
   when the model is sharded (a one-rank sharding warns instead) and `"auto"`
-  takes TorchRec's dists; an `EmbeddingBagCollection` ignores `output_dist`. No
+  takes TorchRec's dists. No
   variable batch size per key
   (VBE). Tables with a host/hybrid storage tier (`HybridStorage`) are not
   supported yet. Neither is an `external_storage` that is the only
@@ -979,9 +1003,19 @@ Fields declared first (through `device_id`) are **planner/runtime-heavy**: `Dyna
             (same ``bucket_capacity`` you pass into ``get_sharded_table_capacity``, e.g. ``128`` or ``MAX_BUCKET_CAPACITY``),
             then multiply by a cache ratio or scale if desired. The planner overwrites **per-rank**
             ``local_hbm_for_values`` to ``ceil(global_hbm_for_values / world_size)``.
+        global_ddr_for_values : int
+            Total host memory (DDR) for the values of the ``DynamicEmbStorage`` tier of a caching table, in bytes.
+            Default is 0 (unset). Only read with ``caching=True`` **and** an ``external_storage``, where it selects the
+            cache path (see ``external_storage``); ignored, with a warning, without one. The planner overwrites
+            **per-rank** ``local_ddr_for_values`` to ``ceil(global_ddr_for_values / fanout)``.
         external_storage: Storage
             The external storage/ParamterServer which inherits the interface of Storage, and can be configured per table.
             If not provided, will using DynamicEmbeddingTable as the Storage.
+            With ``caching=True`` the cache path follows from it: without an ``external_storage``, or with one and a
+            ``global_ddr_for_values``, the **inclusive** path (HBM cache ⊂ ``DynamicEmbStorage``, which owns the scores;
+            the PS, if any, sits below the storage and receives what it evicts); with one and no
+            ``global_ddr_for_values``, the **NINE** path (HBM cache + PS, no ``DynamicEmbStorage``; the cache owns the
+            scores). ``NO_EVICTION`` is not supported with an ``external_storage``.
         index_type : Optional[torch.dtype], optional
             Index type of sparse features, will be set to DEFAULT_INDEX_TYPE(torch.int64) by default.
         admit_strategy : Optional[AdmissionStrategy], optional
@@ -1177,7 +1211,7 @@ Keep the DynamicEmb tables of a TorchRec 2D sparse parallelism model (`DMPCollec
 
     #API arguments
     class DynamicEmbReplicaSync:
-        def __init__(self, model: DMPCollection) -> None:
+        def __init__(self, model: DMPCollection, *, max_staging_bytes: int = 256 * 1024**2) -> None:
             """
             Parameters
             ----------
@@ -1185,6 +1219,10 @@ Keep the DynamicEmb tables of a TorchRec 2D sparse parallelism model (`DMPCollec
                 The 2D model whose DynamicEmb tables are kept in agreement. Its tables must be sharded row-wise over
                 the default context's sharding group, keep their values in HBM (no cache, no host tier), and keep a
                 timestamp score (TIMESTAMP or (TIMESTAMP, LFU)). Raises ValueError otherwise.
+            max_staging_bytes : int
+                Per-rank payload staging budget in bytes. Each replica group uses the smallest requested
+                value to size the packed NCCL send and receive buffers, with at least one row per slab.
+                Routing metadata and rows awaiting local insertion use additional memory.
             """
 
         def sync(self) -> List[TableSyncStats]:
@@ -1477,7 +1515,7 @@ The call returns at once with a handle; the scan runs on a thread of its own, on
 **Behavior**
 - *Which tables.* Those whose score strategy has the one you name as a member, so `CUSTOMIZED` takes `CUSTOMIZED` and `(NO_EVICTION, CUSTOMIZED)` tables, and `PRECISE_CUSTOMIZED` takes `PRECISE_CUSTOMIZED` and `(NO_EVICTION, PRECISE_CUSTOMIZED)` tables. A table that is `NO_EVICTION` alone keeps no score and is never picked; naming `NO_EVICTION` is an error. With no table that qualifies the call is not an error: the handle is done at once and says `(0, 0)`. A table that keeps two score words (`(TIMESTAMP, LFU)`, in either order) is taken by both `TIMESTAMP` and `LFU`, and the one you name is the word compared: `TIMESTAMP` its last-access timestamp (an expiry, whatever the key's frequency), `LFU` its frequency (whatever its age). The other word is not looked at, and an erased key loses both. `table_names` narrows the call to the tables you name, each of which must qualify; a name that is in no module, a table that does not qualify, or an empty list is an error, raised before anything starts. With `strict=False` a name that no module of this rank holds is skipped instead, so the same call works on every rank when a table is not on every rank (`TABLE_ROW_WISE`); a held name that does not qualify is still an error. Tables that need different thresholds take one call each (example below).
 - *The threshold.* A key is erased when its score is **strictly below** `threshold`, an int in `[0, 2**64)`, in the unit the score has: the number you set or gave per key, a step, a frequency, or for `TIMESTAMP` the device clock, in ns, which you read with `dynamicemb.device_timestamp()` on the tables' device. An `LFU` frequency is the raw access count: it never decays (a `score_function` only changes how evictions rank), and a key just admitted starts at its first count, so an erase by `LFU` alone also removes the keys that came in recently. A frequency floor usually wants an age condition with it, which this call does not combine. For `(NO_EVICTION, CUSTOMIZED)` and `(NO_EVICTION, PRECISE_CUSTOMIZED)` tables the scores of the keys you keep must be at least 1: an erased slot is cleared to 0, so a key scored 0 ties with one.
-- *Layouts.* Supported: GPU-only tables, and a cache over host storage (only the storage behind the cache is erased; the cache is neither read nor changed, so a key it still holds can be written back when the cache lets it go). Refused when a table of the module would be scanned: host-only tables, `HybridStorage`, and any layout with an `external_storage`.
+- *Layouts.* Supported: GPU-only tables, host-only tables (no HBM for values, `caching=False`), and a cache over host storage (only the storage behind the cache is erased; the cache is neither read nor changed, so a key it still holds can be written back when the cache lets it go). Refused when a table of the module would be scanned: `HybridStorage`, and any layout with an `external_storage`. Host-only tables pin no key: a key a batch is using can be erased between its forward and backward if its score is below the threshold, and that batch's update to it is then dropped (it is never `spared`). Not handled: if a later forward inserts the key again before that backward runs, the backward writes the erased row's updated embedding and optimizer state over the new row (the score is kept). Nothing raises; the row holds those values until the later batch's backward writes it, and a forward, dump or evaluation in between reads them. A loop that runs each backward before the next forward never hits this.
 - *What is spared.* Best effort. A key a prefetched batch is using -- from its prefetch to its backward -- is not erased even if its score is below the threshold; it is counted as spared instead. A key whose score is raised or lowered while the scan runs is erased or not by the score it has when the scan reaches it. If the table is expanded while it is scanned (the training inserted more keys than it has room for), that table is scanned again from its first bucket.
 - *What it overlaps.* Forward, backward and prefetch. **Not** dump, load, `incremental_dump`, `replay_increment`, `pop_evicted_keys`, `pop_erased_keys` or evaluation: call `wait()` on the handle first; this is not checked. The prefetch of a batch waits for the chunk the scan is in and the few it has in flight, not for the whole scan.
 - *Which stream.* By default each module makes one stream of its own and keeps it, and the scan overlaps the training. You can pass a stream of the tables' device. The one the training runs on, the default stream or the prefetch stream also work, but the scan is then queued among the training's kernels, does not overlap them, and a `UserWarning` says so.
@@ -1762,8 +1800,12 @@ class MultiTableAdmitter(abc.ABC):
 
         ``frequencies`` is how often each key occurred in *this batch*, where
         the module counts occurrences at all; None means treat each key as one.
-        It is an increment, not a running total -- any total is the admitter's
-        own to keep.
+        On input it is an increment, not a running total -- any total is
+        the admitter's own to keep. It is a copy made for this call and it is
+        where an answer goes back: an admitter that keeps a running total
+        overwrites it in place with each key's total (this batch included),
+        which a table that evicts by LFU takes as the score the key is inserted
+        with; one that keeps none leaves it as it is.
         """
 
     def state(self) -> Optional[Counter]:
@@ -1789,6 +1831,10 @@ class MultiTableAdmitter(abc.ABC):
 `FrequencyAdmissionStrategy` admits a key once it has been seen often enough,
 and carries the counter it accumulates into, so admission is configured in one
 place. Its admitter erases a key from that counter the moment it is admitted.
+On a table that evicts by LFU (`LFU`, or `(TIMESTAMP, LFU)` in either order) it
+also writes each key's running count over its score, so an admitted key's score
+includes the occurrences it waited with and it ranks as if it had been in the
+table since it was first seen.
 
 ```python
 class FrequencyAdmissionStrategy(AdmissionStrategy):
@@ -1885,9 +1931,17 @@ The switching between training and evaluation modes should be consistent with `n
 
 Due to limited resources, the dynamic embedding table does not pre allocate memory for all keys. If a key appears for the first time during training, it will be initialized immediately during the training process. Please see `initializer_args` and `eval_initializer_args` in `DynamicEmbTableOptions` for more information.
 
-## Hierarchical sequence dist
+<a id="hierarchical-sequence-dist"></a>
 
-`output_dist="hierarchical"` in `DynamicEmbTableOptions` replaces TorchRec's input and output dists of row-wise `EmbeddingCollection` shardings with DynamicEmb's hierarchical dist.
+## Hierarchical dist
+
+For a row-wise `EmbeddingCollection`, set
+`DynamicEmbTableOptions(output_dist="hierarchical", output_dist_capacity=...)`
+to use the hierarchical dist. A row-wise `EmbeddingBagCollection` uses those
+same table options with `DynamicEmbeddingBagCollectionSharder(use_index_dedup=True)`.
+See [Choosing communication for pooled embeddings](#choosing-communication-for-pooled-embeddings).
+Evaluation, mixed embedding dimensions, and variable-stride batches use
+TorchRec's pooled distribution.
 
 - Set `output_dist_capacity` from what the model's batches need: `hier_needs` and `hier_capacities` in `benchmark/benchmark_utils.py` count it.
 - Use tables of `dist_type` `roundrobin` (the default), `hash_roundrobin` or `hash_bucket`. With a `continuous` table, `"hierarchical"` raises `ValueError` at the first `input_dist()`, and `"auto"` takes TorchRec's dists ([docs/hier_output_dist.md](./docs/hier_output_dist.md), section 6).
@@ -1932,6 +1986,16 @@ dynamicemb supports caching hot embeddings on GPU memory, and you can prefetch k
 
 dynamicemb supports external storage once `external_storage` in `DynamicEmbTableOptions` inherits the `Storage` interface under [types.py](./dynamicemb/types.py). 
 Refer to demo `PyDictStorage` in [unit test](./test/test_batched_dynamic_embedding_tables_v2.py) for detailed usage.
+
+With `caching=True` an `external_storage` takes one of two places, chosen by `global_ddr_for_values`:
+
+| `external_storage` | `global_ddr_for_values` | Cache path | Tiers | Scores owned by |
+|---|---|---|---|---|
+| unset | (ignored) | inclusive | cache ⊂ `DynamicEmbStorage` (whole table) | the storage |
+| set | > 0 | inclusive | cache ⊂ `DynamicEmbStorage` (`local_ddr_for_values`) ⊂ PS | the storage |
+| set | unset | NINE | cache + PS | the cache (a single `score_strategy`; not a compound one) |
+
+The inclusive path ranks the cache by timestamp only. The NINE path (non-inclusive, non-exclusive: the PS is opaque, so a key can be in both) keeps the table's own `score_strategy` in the cache and writes each evicted key to the PS with its score. `NO_EVICTION` is not supported with an `external_storage`, and neither is a compound `score_strategy` (e.g. `(TIMESTAMP, LFU)`) on the NINE path, which keeps one score word per key; evaluation does not read a PS that sits below the storage (inclusive + PS) and raises, while NINE evaluates through cache and PS. Async erase and `incremental_dump` support the inclusive path without a PS only.
 
 
 ## Table expansion

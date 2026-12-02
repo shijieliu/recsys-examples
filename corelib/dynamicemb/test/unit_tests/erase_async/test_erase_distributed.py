@@ -16,7 +16,7 @@
 """``erase_by_score_async`` on a model TorchRec has sharded.
 
 Run with ``torchrun --nproc_per_node 2``. The model is a ``DistributedModelParallel``
-around an ``EmbeddingCollection`` of dynamicemb tables sharded row-wise: every key lives
+around a sequence or pooled collection of dynamicemb tables sharded row-wise: every key lives
 on the rank its hash picks, so no rank holds a table, and the call has to find the fused
 tables inside the wrapper, erase on each rank what that rank holds, and add it up.
 
@@ -30,7 +30,7 @@ every rank, and looks at what the tables hold, gathered over the ranks:
 * with the keys scored per table (``CUSTOMIZED``), per key (``PRECISE_CUSTOMIZED``), and
   per key in tables that never evict -- the use the feature is for;
 * with and without ``use_index_dedup``;
-* a layout that cannot be scanned is refused, and nothing is erased.
+* the same beside training on host-only tables (no HBM for values).
 """
 
 import os
@@ -84,7 +84,7 @@ def _device() -> torch.device:
     return torch.device(f"cuda:{torch.cuda.current_device()}")
 
 
-def _model(strategy, use_index_dedup=False, hbm_scale=1.0):
+def _model(strategy, use_index_dedup=False, hbm_scale=1.0, is_pooled=False):
     names = [idx_to_name(0, i) for i in range(NUM_TABLES)]
     model = create_model(
         num_embedding_collections=1,
@@ -93,6 +93,7 @@ def _model(strategy, use_index_dedup=False, hbm_scale=1.0):
         optimizer_kwargs=get_optimizer_kwargs("sgd"),
         score_strategy=strategy,
         use_index_dedup=use_index_dedup,
+        is_pooled=is_pooled,
         global_hbm_budget_scale=hbm_scale,
     )
     return model, [f for f, _ in names], [t for _, t in names]
@@ -171,10 +172,12 @@ def _expect(model, table_names, keys, what: str) -> None:
     )
 
 
-def check_erase(case: str, use_index_dedup: bool) -> None:
+def check_erase(case: str, use_index_dedup: bool, is_pooled: bool = False) -> None:
     strategy, asked, per_key = CASES[case]
-    model, feature_names, table_names = _model(strategy, use_index_dedup)
-    label = f"{case}, dedup={use_index_dedup}"
+    model, feature_names, table_names = _model(
+        strategy, use_index_dedup, is_pooled=is_pooled
+    )
+    label = f"{case}, dedup={use_index_dedup}, pooled={is_pooled}"
     assert get_dynamic_emb_module(model), "the call would find no table in the model"
 
     _train(model, feature_names, OLD_KEYS, per_key, OLD_SCORE)
@@ -197,10 +200,13 @@ def check_erase(case: str, use_index_dedup: bool) -> None:
     hier_switch.release()
 
 
-def check_erase_beside_training(case: str) -> None:
+def check_erase_beside_training(case: str, hbm_scale: float = 1.0) -> None:
     strategy, asked, per_key = CASES[case]
-    model, feature_names, table_names = _model(strategy)
-    label = f"{case}, beside training"
+    model, feature_names, table_names = _model(strategy, hbm_scale=hbm_scale)
+    label = f"{case}, beside training, hbm_scale={hbm_scale}"
+    if hbm_scale == 0.0:
+        layouts = {str(m._storage_layout) for m in get_dynamic_emb_module(model)}
+        assert layouts == {"DDR"}, layouts
 
     _train(model, feature_names, OLD_KEYS, per_key, OLD_SCORE)
     _train(model, feature_names, NEW_KEYS, per_key, NEW_SCORE)
@@ -218,21 +224,6 @@ def check_erase_beside_training(case: str) -> None:
     hier_switch.release()
 
 
-def check_host_only_is_refused() -> None:
-    """No HBM for values: the tables are on the host, with no key map to scan on the GPU.
-    The call says so on every rank, and nothing was erased."""
-    model, feature_names, table_names = _model(S.CUSTOMIZED, hbm_scale=0.0)
-    _train(model, feature_names, OLD_KEYS, False, OLD_SCORE)
-    try:
-        erase_by_score_async(model, S.CUSTOMIZED, THRESHOLD)
-    except NotImplementedError as error:
-        assert "HOST_ONLY" in str(error), str(error)
-    else:
-        raise AssertionError("an erase of a host-only table was not refused")
-    _expect(model, table_names, OLD_KEYS, "host only")
-    hier_switch.release()
-
-
 if __name__ == "__main__":
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
     dist.init_process_group(backend="nccl")
@@ -240,7 +231,8 @@ if __name__ == "__main__":
         check_erase(case, use_index_dedup=False)
         check_erase(case, use_index_dedup=True)
         check_erase_beside_training(case)
-    check_host_only_is_refused()
+        check_erase_beside_training(case, hbm_scale=0.0)
+    check_erase("per table", use_index_dedup=True, is_pooled=True)
     dist.barrier()
     if dist.get_rank() == 0:
         print("test_erase_distributed: all cases passed", flush=True)
