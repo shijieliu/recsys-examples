@@ -756,3 +756,60 @@ def test_gated_probe_with_bucket_sizes(main, overflow, erase):
     assert torch.equal(result[1][:live], reference[1][:live])
     assert torch.equal(cache._ref_counter, reference_pins)
     assert int(result[3]) == int(expected_misses.sum())
+
+
+def test_ranked_cache_misses_remain_reachable_in_partially_full_buckets():
+    bucket_width = 1024
+    arrivals_per_bucket = 96
+    buckets = 1024
+    capacity = buckets * bucket_width
+    cache = get_scored_table([capacity], bucket_capacity=bucket_width, enable_overflow=True)
+    backing = get_scored_table([bucket_width], bucket_capacity=bucket_width, use_rows=True)
+    key_pool = torch.arange(1, 2 * capacity + 1, device="cuda")
+    ordered, offsets, _ = cache.bucketize_keys(key_pool, torch.zeros_like(key_pool))
+    assert offsets.diff().min() >= bucket_width + arrivals_per_bucket
+    # Mix already-full buckets with buckets that fill during the batch and
+    # buckets that must still have empty slots after the entire exchange.
+    ids = torch.arange(buckets, device="cuda")
+    occupied = _ids([1024, 948, 909, 880, 985, 976, 967, 1000])[ids % 8]
+    cols = torch.arange(bucket_width, device="cuda")
+    resident = ordered[(offsets[:-1, None] + cols)[cols < occupied[:, None]]]
+    incoming = ordered[(offsets[:-1, None] + occupied[:, None] + cols[:arrivals_per_bucket]).T.flatten()]
+    const = (None, ScorePolicy.CONST)
+    score = ScoreArg("timestamp", *const)
+    gen = torch.Generator(device="cuda").manual_seed(1729)
+    resident = resident[torch.randperm(len(resident), device="cuda", generator=gen)]
+    resident_slots = cache.insert(
+        resident, torch.zeros_like(resident), ScoreArg("timestamp", None, ScorePolicy.GLOBAL_TIMER)
+    )
+    assert (resident_slots >= 0).all()
+    cached = torch.zeros((capacity + cache.overflow_bucket_capacity_, 4), device="cuda")
+    backed = torch.zeros((bucket_width, 4), device="cuda")
+
+    def layout(rows):
+        return _ids([rows.data_ptr()]), None, None, 4, 4, rows.dtype
+
+    cache_map, back_map = _maps(cache, backing)
+    mutation = (
+        cache.bucket_sizes, cache.overflow_bucket_sizes, cache.score_fn_key_,
+        backing.bucket_sizes, backing.row_counters_, backing.row_limits_, backing.score_fn_key_,
+    )
+    n = incoming.numel()
+    # A placement warp visits different bucket occupancies on successive
+    # grid-stride iterations. An eviction before a true vacancy may install
+    # a key beyond the first hole where every later lookup stops.
+    keys = incoming[torch.randperm(n, device="cuda", generator=gen)]
+    tids = torch.zeros_like(keys)
+    slots = torch.full_like(keys, -1)
+    empty = keys[:0]
+    exchange_cache_storage(
+        cache_map, back_map, layout(cached), layout(backed), mutation,
+        (None, ScorePolicy.GLOBAL_TIMER), const,
+        (keys, tids, None, torch.arange(n, device="cuda"), _ids([n])),
+        (empty, empty, empty, _ids([0])), torch.ones((n, 4), device="cuda"), slots,
+        False, False,
+    )
+    assert torch.equal(cache.bucket_sizes, (occupied + arrivals_per_bucket).clamp_max(bucket_width).int())
+    _, found, physical = cache.lookup_with_overflow(keys, tids, score)
+    assert bool(found.all())
+    assert torch.equal(physical, slots)
