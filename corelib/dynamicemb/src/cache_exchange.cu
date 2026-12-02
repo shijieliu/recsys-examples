@@ -651,7 +651,8 @@ __global__ void stage_adam_weights(const int64_t *incoming, const int64_t *order
   }
 }
 
-__global__ void gather_staged_adam_weights(CacheSequence seq, const int64_t *positions,
+template <int RowVectors>
+__global__ void gather_staged_weights(CacheSequence seq, const int64_t *positions,
                                           const uint4 *staged) {
   constexpr int lanes = 8;
   const int64_t i = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / lanes;
@@ -659,7 +660,7 @@ __global__ void gather_staged_adam_weights(CacheSequence seq, const int64_t *pos
   const auto entry = seq.reverse[i];
   CUDA_KERNEL_ASSERT(entry >= 0 && entry < seq.unique_capacity);
   if (!seq.misses[entry]) return;
-  const uint4 *src = staged + positions[entry] * 96;
+  const uint4 *src = staged + positions[entry] * RowVectors;
   uint4 *dst = reinterpret_cast<uint4 *>(seq.out) + i * 32;
 #pragma unroll
   for (int j = threadIdx.x % lanes; j < 32; j += lanes) dst[j] = src[j];
@@ -693,6 +694,23 @@ void finish_cache_adam_exchange(DeferredAdamExchange &pending) {
   }
   const int grid = std::max(1, at::cuda::getCurrentDeviceProperties()->multiProcessorCount / 2);
   auto *staged = static_cast<uint4 *>(pending.staged.data_ptr());
+  if (pending.staged.size(1) == 128) {
+    const auto victims = pending.targets.numel();
+    if (victims) {
+      auto order = group_exchange_rows(pending.incoming, 0, pending.targets, stream);
+      exchange_ordered_rows<32, false, false><<<grid, kThreads, 0, stream>>>(
+          nullptr, order.data_ptr<int64_t>(), nullptr, 0,
+          pending.sources.data_ptr<int64_t>(), pending.targets.data_ptr<int64_t>(), victims, grid);
+      DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    constexpr int tile = cache_rows_per_tile<32>;
+    ValuePointers table{pending.ptrs.data_ptr<int64_t>(), nullptr, nullptr, 128};
+    install_rows_tiled<32><<<(pending.attempted + tile - 1) / tile, kThreads, 0, stream>>>(
+        table, {}, pending.slots.data_ptr<int64_t>(), pending.tids.data_ptr<int64_t>(),
+        staged, nullptr, nullptr, 0, pending.attempted);
+    DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
   exchange_adam_moments<<<grid, kThreads, 0, stream>>>(pending.incoming.data_ptr<int64_t>(),
       pending.order.data_ptr<int64_t>(), staged, pending.attempted,
       pending.sources.data_ptr<int64_t>(), pending.targets.data_ptr<int64_t>(), pending.targets.numel());
@@ -983,12 +1001,13 @@ ExchangeResult exchange_cache_storage(
         // Each incoming key missed cache, and all true hits are pinned.
         // With no backing insert the victims and inputs own disjoint rows.
         auto incoming = prefix ? deferred_sources->narrow(0, prefix, remaining) : *deferred_sources;
-        auto order = group_exchange_rows(incoming, remaining, targets, stream);
+        Tensor order;
         const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
         // The caller owns the two tiers through the matching backward or
         // an earlier state access. No backing slot can be replaced in this
         // exchange, and every live miss has an existing, resolved source.
-        if (deferred_adam && sequence && seq.capacity && !prefix && !short_rows &&
+        if (deferred_adam && sequence && seq.capacity && ((!prefix && !short_rows) ||
+            (short_rows && remaining >= 3 * kMinOrderedVictims && victims >= 3 * kMinOrderedVictims)) &&
             !spill && !retain && !cache_inputs && attempted <= values.size(0) &&
             !addresses.layout_tags && !bv.value_dims) {
           Opt positions;
@@ -1005,21 +1024,45 @@ ExchangeResult exchange_cache_storage(
                 cm, slots.data_ptr<int64_t>(), cache_tids, outputs, attempted, unique_slots,
                 slot_indices.numel(), positions->data_ptr<int64_t>());
             DEMB_CUDA_KERNEL_LAUNCH_CHECK();
-            const int readers = std::max(1, sms / 4);
-            stage_adam_weights<<<readers + 2 * sms, kThreads, 0, stream>>>(
-                incoming.data_ptr<int64_t>(), order.data_ptr<int64_t>(), order.numel(),
-                staged, readers, seq);
-            DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+            // Finish a bounded number of dirty host writes on the owner's stream.
+            // Miss output reads the staged incoming weights. Physical cache slots
+            // keep the victim values until every writeback has completed.
+            const int64_t tail = short_rows ? std::min<int64_t>(victims / 8, 12 * 2048) : 0;
+            const int64_t forward_victims = victims - tail;
+            order = group_exchange_rows(incoming, remaining, targets.narrow(0, 0, forward_victims), stream);
             constexpr int threads = 256, rows_per_block = threads / 8;
-            gather_staged_adam_weights<<<(seq.capacity + rows_per_block - 1) / rows_per_block,
-                                         threads, 0, stream>>>(
-                seq, positions->data_ptr<int64_t>(), staged);
-            DEMB_CUDA_KERNEL_LAUNCH_CHECK();
-            deferred_adam->append(DeferredAdamExchange{incoming, order, values,
-                sources, targets, std::get<0>(cache_values), slots, c_tids, attempted});
+            const int gather_grid = (seq.capacity + rows_per_block - 1) / rows_per_block;
+            if (short_rows) {
+              constexpr int window = 512;
+              const int blocks = std::max(1, sms / 11);
+              exchange_ordered_rows<32, true, true, window><<<blocks + 2 * sms, window, 0, stream>>>(
+                  incoming.data_ptr<int64_t>(), order.data_ptr<int64_t>(), staged + prefix * 32,
+                  remaining, sources.data_ptr<int64_t>(), targets.data_ptr<int64_t>(), forward_victims,
+                  blocks, seq);
+              DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+              gather_staged_weights<32><<<gather_grid, threads, 0, stream>>>(
+                  seq, positions->data_ptr<int64_t>(), staged);
+              DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+              auto empty = slots.narrow(0, 0, 0);
+              deferred_adam->append(DeferredAdamExchange{empty, empty, values,
+                  sources.narrow(0, forward_victims, tail), targets.narrow(0, forward_victims, tail),
+                  std::get<0>(cache_values), slots, c_tids, attempted});
+            } else {
+              const int readers = std::max(1, sms / 4);
+              stage_adam_weights<<<readers + 2 * sms, kThreads, 0, stream>>>(
+                  incoming.data_ptr<int64_t>(), order.data_ptr<int64_t>(), order.numel(),
+                  staged, readers, seq);
+              DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+              gather_staged_weights<96><<<gather_grid, threads, 0, stream>>>(
+                  seq, positions->data_ptr<int64_t>(), staged);
+              DEMB_CUDA_KERNEL_LAUNCH_CHECK();
+              deferred_adam->append(DeferredAdamExchange{incoming, order, values,
+                  sources, targets, std::get<0>(cache_values), slots, c_tids, attempted});
+            }
             return {attempted, evicted, refused, std::move(spills), std::move(sequence_output)};
           }
         }
+        order = group_exchange_rows(incoming, remaining, targets, stream);
         const auto exchange_rows = [&](auto vectors) {
           constexpr int width = decltype(vectors)::value;
           // Limit the number of sparse host regions in flight. Three-stripe

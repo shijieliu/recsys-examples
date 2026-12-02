@@ -916,11 +916,11 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         if (
             type(self) is BatchedDynamicEmbeddingTablesV2
             and self._storage_layout == StorageLayout.CACHING
-            and self._optimizer_type == EmbOptimType.ADAM
+            and self._optimizer_type in (EmbOptimType.ADAM, EmbOptimType.SGD, EmbOptimType.EXACT_SGD)
             and self._cache._state.uniform_value_shape
             and self._cache._state.emb_dtype == self.output_dtype == torch.float32
             and self._cache._state.emb_dim == 128
-            and self._cache._state.value_dim == 384
+            and self._cache._state.value_dim == (384 if self._optimizer_type == EmbOptimType.ADAM else 128)
             and self.pooling_mode == DynamicEmbPoolingMode.NONE
             and not self._storage.can_expand()
         ):
