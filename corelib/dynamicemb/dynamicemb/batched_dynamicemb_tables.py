@@ -120,6 +120,7 @@ from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
 from torch import Tensor, nn  # usort:skip
 
 
+from dynamicemb.cache_adam_exchange import CacheAdamExchange, guard_cache_adam_call
 from dynamicemb.host_adam_snapshot import HostAdamSnapshots, guard_host_adam_call
 
 
@@ -911,6 +912,20 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             self._optimizer_type,
         )
 
+        self._cache_adam_exchange = None
+        if (
+            self._storage_layout == StorageLayout.CACHING
+            and self._optimizer_type == EmbOptimType.ADAM
+            and self._cache._state.uniform_value_shape
+            and self._cache._state.emb_dtype == self.output_dtype == torch.float32
+            and self._cache._state.emb_dim == 128
+            and self._cache._state.value_dim == 384
+            and self.pooling_mode == DynamicEmbPoolingMode.NONE
+            and not self._storage.can_expand()
+        ):
+            self._cache_adam_exchange = CacheAdamExchange(self.device_id)
+            self._cache._cache_adam_exchange = self._cache_adam_exchange
+
     def _create_initializers(self) -> None:
         """One initializer per module, not per table.
 
@@ -1118,6 +1133,12 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         optimizer.get_state_dtype(self.embedding_dtype)
         return optimizer
 
+    def __getstate__(self):
+        owner = getattr(self, "_cache_adam_exchange", None)
+        if owner is not None:
+            owner.disable()
+        return super().__getstate__()
+
     def split_embedding_weights(self) -> List[Tensor]:
         """
         Returns a list of weights, split by table
@@ -1133,10 +1154,12 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
         return splits
 
+    @guard_cache_adam_call
     def flush(self) -> None:
         if self._caching and self._cache is not None:
             flush_cache(self._cache, self._storage, self._external_storage)
 
+    @guard_cache_adam_call
     def reset_cache_states(self) -> None:
         if self._caching and self._cache is not None:
             self._cache.reset()
@@ -1160,6 +1183,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
 
     @property
     def tables(self) -> Storage:
+        if self._cache_adam_exchange is not None:
+            self._cache_adam_exchange.disable()
         if self._host_adam_snapshots is not None:
             self._host_adam_snapshots.disable()
         return self._storage
@@ -1186,6 +1211,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         self._enable_prefetch = value
 
     @guard_host_adam_call
+    @guard_cache_adam_call
     def forward(
         self,
         indices: Tensor,
@@ -1527,6 +1553,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         return frequency_counters if self._consumes_frequency_counters else None
 
     @guard_host_adam_call
+    @guard_cache_adam_call
     def prefetch(
         self,
         indices: Tensor,
@@ -1797,6 +1824,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 )
         score_word = self.erase_score_word(score_strategy, table_ids)
         storage, gate = self._storage, self._table_gate
+        if self._cache_adam_exchange is not None:
+            self._cache_adam_exchange.disable()
         return self._eraser.submit(
             lambda counts: storage.erase_by_score(
                 threshold,
@@ -1811,6 +1840,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         )
 
     @guard_host_adam_call
+    @guard_cache_adam_call
     def fill_tables(
         self,
         load_factor: float = 0.95,
@@ -1993,6 +2023,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             )
         return False
 
+    @guard_cache_adam_call
     def dump(
         self,
         save_dir: str,
@@ -2068,6 +2099,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             counter_table.dump(counter_key_path, counter_frequency_path, table_id)
 
     @guard_host_adam_call
+    @guard_cache_adam_call
     def load(
         self,
         save_dir: str,
@@ -2176,6 +2208,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
                 "that their names match the dumped tables."
             )
 
+    @guard_cache_adam_call
     def export_keys_values(
         self, table_name: str, device: torch.device, batch_size: int = 65536
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -2263,6 +2296,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
             result[name] = pop(i).cpu()  # host tensor
         return result
 
+    @guard_cache_adam_call
     def incremental_dump(
         self,
         named_thresholds: Dict[str, int],
@@ -2503,6 +2537,7 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
         return None
 
     @guard_host_adam_call
+    @guard_cache_adam_call
     def replay_increment(
         self,
         delta: "DeltaDumpResult",

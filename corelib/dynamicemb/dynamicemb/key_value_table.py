@@ -2877,6 +2877,20 @@ def _erase_state_keys(
 
 
 class DynamicEmbCache(Cache):
+    @property
+    def _state(self):
+        # A public cache handle can be retained indefinitely. Reading counters
+        # exposes only host metrics. Accessing its physical state hands control
+        # to the caller, including any tensor or key map obtained from it.
+        owner = self.__dict__.get("_cache_adam_exchange")
+        if owner is not None and owner.enabled and owner.thread != threading.get_ident():
+            owner.disable()
+        return self.__dict__["_state"]
+
+    @_state.setter
+    def _state(self, state):
+        self.__dict__["_state"] = state
+
     def __init__(
         self,
         options: List[DynamicEmbTableOptions],

@@ -21,6 +21,7 @@ from typing import Callable, ContextManager, Optional, Tuple
 import torch
 from dynamicemb.async_erase import TableAccessGate, table_section
 from dynamicemb.dynamicemb_config import DynamicEmbPoolingMode, EvictedItemMode
+from dynamicemb.cache_adam_exchange import guard_cache_adam_backward
 from dynamicemb.host_adam_snapshot import guard_host_adam_backward
 from dynamicemb.initializer import MultiTableInitializer, NormalInitializer
 from dynamicemb.key_value_table import (
@@ -651,6 +652,12 @@ def _prefetch_cache_path(
             back_score = get_insert_score_arg(
                 backing, unique_keys.numel(), device, scores
             )
+            owner = getattr(cache, "_cache_adam_exchange", None)
+            pending = None
+            if (owner is not None and owner.enabled and sequence is not None
+                    and deferred_sources is not None and torch.is_grad_enabled()
+                    and not torch.are_deterministic_algorithms_enabled()):
+                pending = []
             with torch.cuda.nvtx.range("op:exchange_cache_storage"):
                 attempted, evicted, refused, spills, sequence_output = exchange_cache_storage(
                     cache_map,
@@ -670,7 +677,10 @@ def _prefetch_cache_path(
                     backing_on_host=not backing.tables[0].is_device_buffer(),
                     deferred_sources=deferred_sources,
                     sequence=(*sequence, tids, miss_mask) if sequence is not None else None,
+                    deferred_adam=pending,
                 )
+                if pending:
+                    owner.launch(pending[0], cache, storage)
             try:
                 # An external store can be user-defined Python. Deliver backing
                 # victims before dirty cache victims so the freshest value wins.
@@ -1704,6 +1714,7 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
 
     @staticmethod
     @guard_host_adam_backward
+    @guard_cache_adam_backward
     def backward(ctx, grads):
         with torch.cuda.nvtx.range("DynamicEmbeddingFunction.backward"):
             claimed = getattr(ctx, "claimed", None)
@@ -1815,6 +1826,9 @@ class DynamicEmbeddingFunction(torch.autograd.Function):
                         num_input=ctx.num_input,
                     )
 
+            owner = getattr(cache, "_cache_adam_exchange", None)
+            if owner is not None and owner.enabled:
+                owner.join()
             optimizer.step()
 
             unique_table_ids = ctx.unique_table_ids

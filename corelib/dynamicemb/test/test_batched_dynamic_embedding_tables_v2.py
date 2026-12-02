@@ -4863,3 +4863,73 @@ def test_exchange_admission_with_external_hit_and_new_keys():
     cache_hits = model._cache.lookup(queried, tids)[1]
     backing_hits = model._storage.find(queried, tids, copy_mode=CopyMode.VALUE)[5]
     assert cache_hits.tolist() == backing_hits.tolist() == [True, True, False]
+
+
+@pytest.mark.parametrize("handoff", ["backward", "cache", "storage", "stream"])
+def test_cached_adam_weight_snapshot_before_promotion(handoff):
+    """A dirty replacement still serves the old update and installs both new moments."""
+    count = 150528
+    width = 128
+    cache_rows = 180224
+    device = torch.device("cuda", torch.cuda.current_device())
+    keys = torch.arange(2 * count, device=device)
+    tids = torch.zeros_like(keys)
+    # Give every key a repeatable weight and both moments nonzero values.
+    init = torch.arange(384, device=device).float().div_(1024)
+    values = init[None, :] + (keys % 251).float()[:, None].div_(1024)
+    def make():
+        option = DynamicEmbTableOptions(
+            index_type=torch.int64, embedding_dtype=torch.float32, dim=width,
+            init_capacity=4 * count, max_capacity=4 * count,
+            local_hbm_for_values=cache_rows * 384 * 4, bucket_capacity=128,
+            caching=True, score_strategy=DynamicEmbScoreStrategy.TIMESTAMP,
+            initializer_args=DynamicEmbInitializerArgs(mode=DynamicEmbInitializerMode.NORMAL),
+        )
+        model = BatchedDynamicEmbeddingTablesV2(
+            table_options=[option], table_names=["table"], pooling_mode=DynamicEmbPoolingMode.NONE,
+            optimizer=EmbOptimType.ADAM, device=device, output_dtype=torch.float32,
+        )
+        model._storage.insert(keys, tids, values)
+        return model
+
+    model, reference = make(), make()
+    reference._cache_adam_exchange.disable()
+    held_cache = model.cache
+    first, second = keys.split(count)
+    offsets = torch.arange(count + 1, device=device)
+    for batch in (first, second, first):
+        before = model(batch, offsets)
+        after = reference(batch, offsets)
+        torch.testing.assert_close(before, after, atol=0, rtol=0)
+        grad = ((batch % 31).float()[:, None] + init[:128]).contiguous()
+        if batch is first and model._cache_adam_exchange.pending is not None:
+            break
+        before.backward(grad)
+        after.backward(grad)
+    owner = model._cache_adam_exchange
+    assert owner.pending is not None
+    if handoff == "cache":
+        assert held_cache.key_index_map is model._cache._state.key_index_map
+        assert not owner.enabled
+    elif handoff == "storage":
+        assert model.tables is model._storage
+        assert not owner.enabled
+    elif handoff == "stream":
+        alternate = torch.cuda.Stream(device=device)
+        alternate.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(alternate):
+            model.flush()
+        torch.cuda.current_stream().wait_stream(alternate)
+        assert not owner.enabled
+    before.backward(grad)
+    after.backward(grad)
+    model.flush()
+    reference.flush()
+    for layer in (model, reference):
+        assert not layer._cache._state.key_index_map._ref_counter.any()
+    for key_group in keys.split(32768):
+        group_tids = torch.zeros_like(key_group)
+        actual = model._storage.find(key_group, group_tids, copy_mode=CopyMode.VALUE)
+        expected = reference._storage.find(key_group, group_tids, copy_mode=CopyMode.VALUE)
+        assert int(actual[0].item()) == int(expected[0].item()) == 0
+        torch.testing.assert_close(actual[-1], expected[-1], atol=0, rtol=0)
