@@ -2889,6 +2889,9 @@ class DynamicEmbCache(Cache):
 
     @_state.setter
     def _state(self, state):
+        owner = self.__dict__.get("_cache_adam_exchange")
+        if owner is not None:
+            owner.disable()
         self.__dict__["_state"] = state
 
     def __init__(

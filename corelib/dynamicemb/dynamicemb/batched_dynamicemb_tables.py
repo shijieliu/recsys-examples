@@ -914,7 +914,8 @@ class BatchedDynamicEmbeddingTablesV2(nn.Module):
 
         self._cache_adam_exchange = None
         if (
-            self._storage_layout == StorageLayout.CACHING
+            type(self) is BatchedDynamicEmbeddingTablesV2
+            and self._storage_layout == StorageLayout.CACHING
             and self._optimizer_type == EmbOptimType.ADAM
             and self._cache._state.uniform_value_shape
             and self._cache._state.emb_dtype == self.output_dtype == torch.float32

@@ -4865,7 +4865,9 @@ def test_exchange_admission_with_external_hit_and_new_keys():
     assert cache_hits.tolist() == backing_hits.tolist() == [True, True, False]
 
 
-@pytest.mark.parametrize("handoff", ["backward", "cache", "storage", "stream"])
+@pytest.mark.parametrize(
+    "handoff", ["backward", "cache", "storage", "stream", "prefetch", "no_grad", "serialize", "erase"]
+)
 def test_cached_adam_weight_snapshot_before_promotion(handoff):
     """A dirty replacement still serves the old update and installs both new moments."""
     count = 150528
@@ -4913,6 +4915,27 @@ def test_cached_adam_weight_snapshot_before_promotion(handoff):
         assert not owner.enabled
     elif handoff == "storage":
         assert model.tables is model._storage
+        assert not owner.enabled
+    elif handoff == "prefetch":
+        for layer in (model, reference):
+            layer.prefetch(first, offsets)
+        assert owner.pending is None
+        queued, control = model(first, offsets), reference(first, offsets)
+        torch.testing.assert_close(queued, control, atol=0, rtol=0)
+        queued.backward(grad)
+        control.backward(grad)
+    elif handoff == "no_grad":
+        with torch.no_grad():
+            torch.testing.assert_close(model(first, offsets), reference(first, offsets), atol=0, rtol=0)
+        assert owner.pending is None
+    elif handoff == "serialize":
+        import pickle
+        model.__getstate__()
+        assert not owner.enabled
+        assert pickle.loads(pickle.dumps(owner)) is None
+    elif handoff == "erase":
+        result = model.erase_by_score_async(DynamicEmbScoreStrategy.TIMESTAMP, 0)
+        assert result.result()[0] == 0
         assert not owner.enabled
     elif handoff == "stream":
         alternate = torch.cuda.Stream(device=device)

@@ -14,7 +14,7 @@ from dynamicemb_extensions import _finish_cache_adam_exchange
 class CacheAdamExchange:
     def __init__(self, device):
         self.stream = torch.cuda.default_stream(device)
-        self.transfer = torch.cuda.Stream(device=device)
+        self.transfer = None
         self.lock = RLock()
         self.enabled = True
         self.thread = None
@@ -24,6 +24,8 @@ class CacheAdamExchange:
     def launch(self, descriptor, cache, storage):
         # The snapshot and placement are complete on the forward stream. Reading
         # the snapshot and reducing its gradients do not depend on the new moments.
+        if self.transfer is None:
+            self.transfer = torch.cuda.Stream(device=self.stream.device)
         self.transfer.wait_stream(self.stream)
         with torch.cuda.stream(self.transfer):
             try:
@@ -92,6 +94,12 @@ def guard_cache_adam_call(method):
         if owner is None or not owner.enabled:
             return method(model, *args, **kwargs)
         with owner.access():
+            if (method.__name__ == "forward" and
+                    (model.output_alloc is not None or model._admitter is not None
+                     or getattr(model.prefetch, "__func__", None) is not type(model)._default_prefetch)):
+                # An application callback can retain physical state or use a
+                # different stream during the guarded forward.
+                owner.disable()
             return method(model, *args, **kwargs)
     return wrapped
 
